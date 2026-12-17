@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>papro log</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; background: #111; color: #ddd; font: 13px/1.6 ui-monospace, Menlo, monospace; }
+  header { position: sticky; top: 0; display: flex; gap: 12px; padding: 8px 14px; background: #1a1a1a; border-bottom: 1px solid #333; }
+  #state { color: #d66; }
+  #state.live { color: #6c6; }
+  #log { padding: 8px 14px; }
+  .row { display: flex; gap: 12px; }
+  .time { color: #777; flex: none; }
+  .who { flex: none; min-width: 8ch; font-weight: bold; }
+  .text { white-space: pre-wrap; word-break: break-word; }
+  .message .text { color: #9cf; }
+  .task .text { color: #fc6; }
+  .lock .text { color: #f98; }
+  .status .text { color: #aaa; font-style: italic; }
+</style>
+</head>
+<body>
+<header><b>papro</b><span id="state" role="status">connecting…</span></header>
+<main id="log" aria-live="polite"></main>
+<script>
+  const token = new URLSearchParams(location.search).get('token') || localStorage.paproToken || prompt('PAPRO_TOKEN');
+  localStorage.paproToken = token;
+  const log = document.getElementById('log');
+  const state = document.getElementById('state');
+  const hues = {};
+  const hue = name => hues[name] ??= (Object.keys(hues).length * 137) % 360;
+
+  const es = new EventSource('/events/stream?token=' + encodeURIComponent(token));
+  es.onopen = () => { state.textContent = 'live'; state.className = 'live'; };
+  es.onerror = () => {
+    const closed = es.readyState === EventSource.CLOSED;
+    state.textContent = closed ? 'disconnected (wrong token?) — reload' : 'reconnecting…';
+    state.className = '';
+    if (closed) localStorage.removeItem('paproToken');
+  };
+  es.onmessage = msg => {
+    const e = JSON.parse(msg.data);
+    const atBottom = innerHeight + scrollY >= document.body.scrollHeight - 40;
+    const row = document.createElement('div');
+    row.className = 'row ' + e.kind;
+    const parts = [['time', new Date(e.ts * 1000).toLocaleTimeString()], ['who', e.actor], ['text', e.text]];
+    for (const [cls, txt] of parts) {
+      const span = document.createElement('span');
+      span.className = cls;
+      span.textContent = txt; // never innerHTML: messages are user text
+      if (cls === 'who') span.style.color = `hsl(${hue(e.actor)} 70% 65%)`;
+      row.append(span);
+    }
+    log.append(row);
+    if (atBottom) scrollTo(0, document.body.scrollHeight);
+  };
+</script>
+</body>
+</html>
