@@ -13,6 +13,7 @@
   #log { padding: 8px 14px; }
   .row { display: flex; gap: 12px; }
   .time { color: #777; flex: none; }
+  .project { flex: none; min-width: 10ch; color: #888; }
   .who { flex: none; min-width: 8ch; font-weight: bold; }
   .text { white-space: pre-wrap; word-break: break-word; }
   .message .text { color: #9cf; }
@@ -22,17 +23,22 @@
 </style>
 </head>
 <body>
-<header><b>papro</b><span id="state" role="status">connecting…</span></header>
+<header><b>papro</b><span id="scope"></span><span id="state" role="status">connecting…</span></header>
 <main id="log" aria-live="polite"></main>
 <script>
-  const token = new URLSearchParams(location.search).get('token') || localStorage.paproToken || prompt('PAPRO_TOKEN');
+  const params = new URLSearchParams(location.search);
+  const token = params.get('token') || localStorage.paproToken || prompt('PAPRO_TOKEN');
+  const project = params.get('project'); // e.g. ?project=papro; without it, every project
+  document.getElementById('scope').textContent = project ? `project: ${project}` : 'all projects';
   localStorage.paproToken = token;
   const log = document.getElementById('log');
   const state = document.getElementById('state');
   const hues = {};
   const hue = name => hues[name] ??= (Object.keys(hues).length * 137) % 360;
 
-  const es = new EventSource('/events/stream?token=' + encodeURIComponent(token));
+  const query = new URLSearchParams({ token });
+  if (project) query.set('project', project);
+  const es = new EventSource('/events/stream?' + query);
   es.onopen = () => { state.textContent = 'live'; state.className = 'live'; };
   es.onerror = () => {
     const closed = es.readyState === EventSource.CLOSED;
@@ -45,7 +51,7 @@
     const atBottom = innerHeight + scrollY >= document.body.scrollHeight - 40;
     const row = document.createElement('div');
     row.className = 'row ' + e.kind;
-    const parts = [['time', new Date(e.ts * 1000).toLocaleTimeString()], ['who', e.actor], ['text', e.text]];
+    const parts = [['time', new Date(e.ts * 1000).toLocaleTimeString()], ['project', e.project || '·'], ['who', e.actor], ['text', e.text]];
     for (const [cls, txt] of parts) {
       const span = document.createElement('span');
       span.className = cls;

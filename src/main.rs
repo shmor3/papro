@@ -8,8 +8,9 @@ use std::{
     fs,
     io::{BufRead, BufReader},
     path::PathBuf,
+    process::{Command, Stdio},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 type Res<T> = Result<T, Box<dyn Error>>;
@@ -18,29 +19,40 @@ type Res<T> = Result<T, Box<dyn Error>>;
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
-    /// Server address
-    #[arg(long, env = "PAPRO_URL", default_value = "http://127.0.0.1:7878", global = true)]
-    url: String,
-    /// Shared secret; the server requires it on every request
-    #[arg(long, env = "PAPRO_TOKEN", global = true, hide_env_values = true)]
-    token: Option<String>,
+    /// Project to work in [default: this git repo's name, from origin or its folder]
+    #[arg(long, env = "PAPRO_PROJECT", global = true)]
+    project: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Run the server (on one laptop)
+    /// Run the server on this laptop. Makes (and keeps) the token, and prints the exact
+    /// install/join commands for both of you
     Serve {
         #[arg(long, default_value = "0.0.0.0:7878")]
         addr: String,
         #[arg(long, default_value = "papro.db")]
         db: String,
     },
-    /// Take one of the two seats under a name you pick (once per session)
-    Join { name: String },
+    /// Take one of the two seats (run `papro install` in the repo first). Saves the server
+    /// URL, token and seat key, so no other command needs them
+    Join {
+        /// Your name, e.g. ryan
+        #[arg(long)]
+        name: String,
+        /// Server address, as `papro serve` prints it, e.g. http://192.168.1.20:7878
+        #[arg(long)]
+        url: String,
+        /// Shared token, as `papro serve` prints it
+        #[arg(long)]
+        token: String,
+    },
     /// Give up your seat: reopens your claimed tasks, freeing their paths
     Leave,
+    /// Projects with activity, most recent first
+    Projects,
     /// Message your partner
     Send {
         #[arg(required = true, num_args = 1..)]
@@ -82,7 +94,7 @@ enum Cmd {
         #[arg(required = true, num_args = 1..)]
         text: Vec<String>,
     },
-    /// Who's around, what they're doing, what they hold
+    /// Both seats: status, claimed tasks, held paths
     Who,
     /// Recent activity
     Log {
@@ -91,6 +103,17 @@ enum Cmd {
     },
     /// Stream activity live (reconnects on its own)
     Watch,
+    /// One-shot status for a Claude hook: time, git remote status, partner, claims, new messages.
+    /// Marks the messages it shows as read. Always exits 0 so it can't block a prompt
+    Tick {
+        /// Skip `git fetch` (then ahead/behind is as of the last fetch)
+        #[arg(long)]
+        no_fetch: bool,
+    },
+    /// Turn on the per-turn tick hook in this repo, for you only (.claude/settings.local.json)
+    Install,
+    /// Remove papro's tick hook from this repo's .claude/settings.local.json
+    Uninstall,
 }
 
 fn main() {
@@ -100,28 +123,36 @@ fn main() {
     }
 }
 
+const NOT_JOINED: &str = "not joined: in the repo, run `papro install`, then \
+    `papro join --url <url> --token <token> --name <name>` (papro serve prints both)";
+
 fn run(cli: Cli) -> Res<()> {
-    let token = cli.token.filter(|t| !t.is_empty()).ok_or("PAPRO_TOKEN is not set")?;
     let session = load_session();
+    let project = cli.project.or_else(detect_project);
     let c = Client {
-        url: cli.url.trim_end_matches('/').to_string(),
-        token,
+        url: str_of(&session["url"]).to_string(),
+        token: str_of(&session["token"]).to_string(),
         key: str_of(&session["key"]).to_string(),
+        project,
     };
+    // These don't need a seat, so they come before the joined check.
     match cli.cmd {
-        Cmd::Serve { addr, db } => return server::serve(&addr, &db, &c.token),
-        Cmd::Join { name } => {
-            if !session.is_null() {
-                let me = str_of(&session["name"]);
-                return Err(format!("this session already joined as {me}; `papro leave` first").into());
-            }
-            let s = c.post("/join", json!({ "name": name }))?;
-            let path = session_path();
-            if let Some(dir) = path.parent() {
-                fs::create_dir_all(dir)?;
-            }
-            fs::write(&path, s.to_string())?;
-            println!("joined as {}", str_of(&s["name"]));
+        Cmd::Tick { no_fetch } => {
+            tick(&c, &session, !no_fetch);
+            return Ok(());
+        }
+        Cmd::Install => return install(true, !session.is_null()),
+        Cmd::Uninstall => return install(false, true),
+        Cmd::Serve { addr, db } => return server::serve(&addr, &db),
+        Cmd::Join { name, url, token } => return join(&name, &url, &token, &session, c.project),
+        _ => {}
+    }
+    if c.key.is_empty() {
+        return Err(NOT_JOINED.into());
+    }
+    match cli.cmd {
+        Cmd::Tick { .. } | Cmd::Install | Cmd::Uninstall | Cmd::Serve { .. } | Cmd::Join { .. } => {
+            unreachable!("handled above")
         }
         Cmd::Leave => {
             let res = c.post("/leave", json!({}));
@@ -129,6 +160,25 @@ fn run(cli: Cli) -> Res<()> {
             match res {
                 Ok(_) => println!("left; your seat is free"),
                 Err(e) => println!("cleared this session's seat ({e})"),
+            }
+        }
+        Cmd::Projects => {
+            let projects = c.get("/projects")?;
+            if list(&projects).is_empty() {
+                println!("no projects yet");
+            }
+            for p in list(&projects) {
+                let here = if Some(str_of(&p["name"])) == c.project.as_deref() {
+                    " (here)"
+                } else {
+                    ""
+                };
+                let ago = dur(p["active_ago"].as_i64().unwrap_or(0));
+                println!(
+                    "{}{here}  {} open task(s)  active {ago} ago",
+                    str_of(&p["name"]),
+                    p["open_tasks"]
+                );
             }
         }
         Cmd::Send { body } => {
@@ -141,11 +191,24 @@ fn run(cli: Cli) -> Res<()> {
                 println!("no new messages");
             }
             for m in list(&msgs) {
-                println!("[{} ago] {}: {}", ago(&m["ts"]), str_of(&m["sender"]), str_of(&m["body"]));
+                println!(
+                    "[{} ago] {}: {}",
+                    ago(&m["ts"]),
+                    str_of(&m["sender"]),
+                    str_of(&m["body"])
+                );
             }
         }
-        Cmd::Add { title, body, after, paths } => {
-            let t = c.post("/tasks", json!({ "title": title, "body": body, "after": after, "paths": paths }))?;
+        Cmd::Add {
+            title,
+            body,
+            after,
+            paths,
+        } => {
+            let t = c.post(
+                "/tasks",
+                json!({ "title": title, "body": body, "after": after, "paths": paths }),
+            )?;
             println!("added {}", fmt_task(&t));
         }
         Cmd::Tasks { all } => {
@@ -178,18 +241,27 @@ fn run(cli: Cli) -> Res<()> {
         }
         Cmd::Who => {
             let people = c.get("/who")?;
+            println!("project: {}", c.project.as_deref().unwrap_or("?"));
             if list(&people).is_empty() {
                 println!("nobody has joined yet");
             }
             for p in list(&people) {
                 let seen = dur(p["seen_ago"].as_i64().unwrap_or(0));
-                let you = if p["name"] == session["name"] { " (you)" } else { "" };
-                println!("{}{you}  (seen {seen} ago)  {}", str_of(&p["name"]), str_of(&p["status"]));
+                let you = if p["name"] == session["name"] {
+                    " (you)"
+                } else {
+                    ""
+                };
+                println!(
+                    "{}{you}  (seen {seen} ago)  {}",
+                    str_of(&p["name"]),
+                    str_of(&p["status"])
+                );
                 if !list(&p["tasks"]).is_empty() {
-                    println!("    tasks: {}", join(&p["tasks"], "#"));
+                    println!("    tasks: {}", listing(&p["tasks"], "#"));
                 }
                 if !list(&p["paths"]).is_empty() {
-                    println!("    paths: {}", join(&p["paths"], ""));
+                    println!("    paths: {}", listing(&p["paths"], ""));
                 }
             }
         }
@@ -203,29 +275,396 @@ fn run(cli: Cli) -> Res<()> {
     Ok(())
 }
 
-/// Where this session keeps its seat key. One file per machine; override with PAPRO_SESSION_FILE.
+/// Where this laptop keeps its seat: name, key, server URL and token. One per machine;
+/// PAPRO_SESSION_FILE points elsewhere (for running both seats on one machine while testing).
 fn session_path() -> PathBuf {
-    std::env::var_os("PAPRO_SESSION_FILE").map(PathBuf::from).unwrap_or_else(|| {
-        PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".papro/session.json")
-    })
+    std::env::var_os("PAPRO_SESSION_FILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".papro/session.json")
+        })
 }
 
-/// `{"name", "key"}` from `papro join`, or Null if this session hasn't joined.
+/// `{"name", "key", "url", "token"}` from `papro join`, or Null if this laptop hasn't joined.
 fn load_session() -> Value {
-    fs::read_to_string(session_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    fs::read_to_string(session_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+/// The current git repo's name: from the `origin` URL, else the repo folder. Both clones
+/// of a repo share an origin, so both laptops land in the same project without setup.
+fn detect_project() -> Option<String> {
+    let source =
+        git(&["remote", "get-url", "origin"]).or_else(|| git(&["rev-parse", "--show-toplevel"]))?;
+    let name = source
+        .trim_end_matches('/')
+        .trim_end_matches(".git")
+        .rsplit(['/', ':'])
+        .next()?;
+    let name: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "._-".contains(c) {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    Some(name).filter(|n| !n.is_empty())
+}
+
+/// Trimmed stdout of a successful, non-empty command run.
+fn output(cmd: &str, args: &[&str]) -> Option<String> {
+    let out = Command::new(cmd)
+        .args(args)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn git(args: &[&str]) -> Option<String> {
+    output("git", args)
+}
+
+/// `git fetch`, given up on after `limit` so a slow network can't stall the prompt.
+/// Never prompts: a fetch that needs a password just fails.
+fn fetch(limit: Duration) -> bool {
+    let mut cmd = Command::new("git");
+    cmd.args(["fetch", "--quiet"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if std::env::var_os("GIT_SSH_COMMAND").is_none() {
+        cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+    }
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if start.elapsed() < limit => thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+/// `git main: 2 ahead, 1 behind origin/main; 3 uncommitted file(s)`, or None outside a repo.
+fn git_status(do_fetch: bool) -> Option<String> {
+    let branch = git(&["rev-parse", "--abbrev-ref", "HEAD"])?;
+    let mut line = format!("git {branch}");
+    match git(&["rev-parse", "--abbrev-ref", "@{u}"]) {
+        None => line += ": no upstream",
+        Some(upstream) => {
+            let note = match (do_fetch, do_fetch && fetch(Duration::from_secs(3))) {
+                (false, _) => " (as of last fetch)",
+                (true, false) => " (fetch failed; as of last fetch)",
+                (true, true) => "",
+            };
+            let counts =
+                git(&["rev-list", "--left-right", "--count", "HEAD...@{u}"]).unwrap_or_default();
+            let (ahead, behind) = counts.split_once('\t').unwrap_or(("?", "?"));
+            line += &format!(": {ahead} ahead, {behind} behind {upstream}{note}");
+        }
+    }
+    let dirty = git(&["status", "--porcelain"]).map_or(0, |s| s.lines().count());
+    if dirty > 0 {
+        line += &format!("; {dirty} uncommitted file(s)");
+    }
+    Some(line)
+}
+
+fn is_tick_hook(h: &Value) -> bool {
+    let cmd = str_of(&h["command"]);
+    cmd.contains("papro") && cmd.ends_with(" tick")
+}
+
+/// Put papro's tick hook into a Claude settings object (`command` Some), or take it out (None).
+/// Leaves every other key and hook alone; re-adding replaces rather than duplicates.
+/// Returns whether a papro hook was there before.
+fn set_tick_hook(settings: &mut Value, command: Option<&str>) -> Result<bool, String> {
+    let bad = |what: &str| format!("{what} isn't what Claude Code expects; fix it by hand first");
+    let Some(root) = settings.as_object_mut() else {
+        return Err(bad("the settings file"));
+    };
+    let hooks = root.entry("hooks").or_insert_with(|| json!({}));
+    let Some(hooks) = hooks.as_object_mut() else {
+        return Err(bad("\"hooks\""));
+    };
+    let mut entries = match hooks.remove("UserPromptSubmit") {
+        None => vec![],
+        Some(Value::Array(a)) => a,
+        Some(_) => return Err(bad("\"hooks.UserPromptSubmit\"")),
+    };
+    let before: usize = entries.iter().map(|e| list(&e["hooks"]).len()).sum();
+    for e in &mut entries {
+        if let Some(hs) = e.get_mut("hooks").and_then(Value::as_array_mut) {
+            hs.retain(|h| !is_tick_hook(h));
+        }
+    }
+    let after: usize = entries.iter().map(|e| list(&e["hooks"]).len()).sum();
+    entries.retain(|e| {
+        e.get("hooks")
+            .and_then(Value::as_array)
+            .is_none_or(|hs| !hs.is_empty())
+    });
+    if let Some(command) = command {
+        entries
+            .push(json!({ "hooks": [{ "type": "command", "command": command, "timeout": 10 }] }));
+    }
+    if !entries.is_empty() {
+        hooks.insert("UserPromptSubmit".into(), Value::from(entries));
+    }
+    if hooks.is_empty() {
+        root.remove("hooks");
+    }
+    Ok(after < before)
+}
+
+/// This repo's root, its `.claude/settings.local.json` path, and that file's contents
+/// (`{}` if it doesn't exist yet).
+fn local_settings() -> Res<(String, PathBuf, Value)> {
+    let root = git(&["rev-parse", "--show-toplevel"])
+        .ok_or("not in a git repo: run this inside the project")?;
+    let path = PathBuf::from(&root).join(".claude/settings.local.json");
+    let settings = match fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str(&text)
+            .map_err(|e| format!("{} isn't valid JSON ({e}); fix it first", path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(e) => return Err(e.into()),
+    };
+    Ok((root, path, settings))
+}
+
+fn has_tick_hook(settings: &Value) -> bool {
+    list(&settings["hooks"]["UserPromptSubmit"])
+        .iter()
+        .any(|e| list(&e["hooks"]).iter().any(is_tick_hook))
+}
+
+/// `papro join`: needs the tick hook in this repo first, so Claude hears from the pair
+/// from its first turn. Saves URL, token and seat key (owner-only file: it holds the token).
+///
+/// Once joined, this laptop stays joined until `papro leave` or a join to a *different* papro.
+/// A papro is its URL plus its token (each new database makes a new token), so a new server,
+/// a reset database or a changed host address all count as different and simply replace the
+/// saved setup. Re-joining the same papro is a no-op under the same name, refused under another.
+fn join(name: &str, url: &str, token: &str, session: &Value, project: Option<String>) -> Res<()> {
+    let (name, token) = (name.trim(), token.trim());
+    let url = url.trim().trim_end_matches('/');
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err(
+            "--url should look like http://192.168.1.20:7878 (papro serve prints it)".into(),
+        );
+    }
+    let (_, path, settings) = local_settings()?;
+    if !has_tick_hook(&settings) {
+        return Err(format!(
+            "no papro hook in {}: run `papro install` first, so Claude sees your partner each turn",
+            path.display()
+        )
+        .into());
+    }
+    let (me, old_url) = (str_of(&session["name"]), str_of(&session["url"]));
+    if !session.is_null() && old_url == url && str_of(&session["token"]) == token {
+        if me == name {
+            println!("already joined as {me} at {url}; nothing to change");
+            return Ok(());
+        }
+        return Err(format!(
+            "this laptop is joined as {me} at {url}; `papro leave` first to use another name"
+        )
+        .into());
+    }
+    let c = Client {
+        url: url.into(),
+        token: token.trim().into(),
+        key: String::new(),
+        project,
+    };
+    let seat = c.post("/join", json!({ "name": name }))?;
+    let saved = json!({ "name": seat["name"], "key": seat["key"], "url": url, "token": c.token });
+    let path = session_path();
+    fs::create_dir_all(path.parent().ok_or("bad session path")?)?;
+    {
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)?;
+        file.write_all(saved.to_string().as_bytes())?;
+    }
+    if session.is_null() {
+        println!("joined as {} at {url}", str_of(&seat["name"]));
+    } else {
+        println!(
+            "joined as {} at {url} (replaces {me} at {old_url})",
+            str_of(&seat["name"])
+        );
+    }
+    Ok(())
+}
+
+/// `papro install` / `uninstall`: edit this repo's `.claude/settings.local.json`, which is
+/// per project and per person, and make sure git ignores it.
+fn install(add: bool, joined: bool) -> Res<()> {
+    let (root, path, mut settings) = local_settings()?;
+    // Full path, so the hook works whether or not papro is on Claude's PATH.
+    let command = format!("'{}' tick", std::env::current_exe()?.display());
+    let had = set_tick_hook(&mut settings, add.then_some(command.as_str()))?;
+    if !add && !had {
+        println!("no papro hook in {}", path.display());
+        return Ok(());
+    }
+    fs::create_dir_all(path.parent().ok_or("bad path")?)?;
+    fs::write(&path, serde_json::to_string_pretty(&settings)? + "\n")?;
+    if !add {
+        println!("removed the papro tick hook from {}", path.display());
+        return Ok(());
+    }
+    println!(
+        "{} the papro tick hook in {}",
+        if had { "updated" } else { "added" },
+        path.display()
+    );
+    let ignored = Command::new("git")
+        .args([
+            "-C",
+            &root,
+            "check-ignore",
+            "-q",
+            ".claude/settings.local.json",
+        ])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !ignored {
+        let exclude = git(&[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "info/exclude",
+        ])
+        .ok_or("can't find .git/info/exclude")?;
+        let mut text = fs::read_to_string(&exclude).unwrap_or_default();
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text += ".claude/settings.local.json\n";
+        fs::create_dir_all(PathBuf::from(&exclude).parent().ok_or("bad path")?)?;
+        fs::write(&exclude, text)?;
+        println!("kept it out of git via {exclude}");
+    }
+    println!(
+        "new Claude sessions here pick it up; in one that's already running, open /hooks once"
+    );
+    if !joined {
+        println!(
+            "next: papro join --url <url> --token <token> --name <name>   (papro serve prints it)"
+        );
+    }
+    Ok(())
+}
+
+/// Status lines for a Claude `UserPromptSubmit` hook. Every probe degrades to a line saying
+/// what's wrong instead of failing, because a failing hook would block the prompt.
+fn tick(c: &Client, session: &Value, do_fetch: bool) {
+    println!(
+        "time {}",
+        output("date", &["+%Y-%m-%d %H:%M %Z"]).unwrap_or_default()
+    );
+    if let Some(line) = git_status(do_fetch) {
+        println!("{line}");
+    }
+    let project = c.project.as_deref().unwrap_or("?");
+    if c.key.is_empty() {
+        return println!("papro {project}: {NOT_JOINED}");
+    }
+    let me = str_of(&session["name"]);
+    // Inbox last: reading it marks messages read, so only do it once the rest has worked.
+    let fetched = c
+        .get("/who")
+        .and_then(|p| Ok((p, c.get("/tasks")?, c.post("/inbox", json!({}))?)));
+    let (people, tasks, msgs) = match fetched {
+        Ok(x) => x,
+        Err(e) => return println!("papro {project}: {e}"),
+    };
+    println!("papro {project} (you: {me})");
+    let claims = |name: &str| {
+        let mine: Vec<String> = list(&tasks)
+            .iter()
+            .filter(|t| t["status"] == "claimed" && t["owner"] == name)
+            .map(|t| format!("#{} {}", t["id"], str_of(&t["title"])))
+            .collect();
+        if mine.is_empty() {
+            "no task claimed".to_string()
+        } else {
+            format!("has {}", mine.join(", "))
+        }
+    };
+    match list(&people).iter().find(|p| p["name"] != me) {
+        Some(p) => {
+            let name = str_of(&p["name"]);
+            let seen = dur(p["seen_ago"].as_i64().unwrap_or(0));
+            let status = str_of(&p["status"]);
+            let status = if status.is_empty() {
+                String::new()
+            } else {
+                format!(", \"{status}\"")
+            };
+            println!("  {name}: seen {seen} ago{status}; {}", claims(name));
+        }
+        None => println!("  partner: the other seat is empty"),
+    }
+    println!("  you: {}", claims(me));
+    let open: Vec<&Value> = list(&tasks)
+        .iter()
+        .filter(|t| t["status"] == "open")
+        .collect();
+    let ready = open
+        .iter()
+        .filter(|t| list(&t["blocked_by"]).is_empty())
+        .count();
+    println!("  board: {} open, {ready} unblocked", open.len());
+    for m in list(&msgs) {
+        println!(
+            "  message from {} ({} ago): {}",
+            str_of(&m["sender"]),
+            ago(&m["ts"]),
+            str_of(&m["body"])
+        );
+    }
 }
 
 struct Client {
     url: String,
     token: String,
     key: String,
+    project: Option<String>,
 }
 
 impl Client {
     fn request(&self, method: &str, path: &str) -> ureq::Request {
-        let req = ureq::request(method, &format!("{}{path}", self.url))
+        let mut req = ureq::request(method, &format!("{}{path}", self.url))
             .set("Authorization", &format!("Bearer {}", self.token));
-        if self.key.is_empty() { req } else { req.set("X-Papro-Session", &self.key) }
+        if !self.key.is_empty() {
+            req = req.set("X-Papro-Session", &self.key);
+        }
+        if let Some(p) = &self.project {
+            req = req.set("X-Papro-Project", p);
+        }
+        req
     }
 
     fn send(&self, method: &str, path: &str, body: Option<Value>) -> Res<Value> {
@@ -261,12 +700,17 @@ impl Client {
 fn watch(c: &Client) -> Res<()> {
     let mut last: Option<i64> = None;
     loop {
-        let path = last.map_or_else(|| "/events/stream".to_string(), |id| format!("/events/stream?since={id}"));
+        let path = last.map_or_else(
+            || "/events/stream".to_string(),
+            |id| format!("/events/stream?since={id}"),
+        );
         match c.request("GET", &path).call() {
             Ok(r) => {
                 for line in BufReader::new(r.into_reader()).lines() {
                     let Ok(line) = line else { break };
-                    let Some(e) = line.strip_prefix("data:").and_then(|d| serde_json::from_str::<Value>(d.trim()).ok())
+                    let Some(e) = line
+                        .strip_prefix("data:")
+                        .and_then(|d| serde_json::from_str::<Value>(d.trim()).ok())
                     else {
                         continue;
                     };
@@ -275,7 +719,9 @@ fn watch(c: &Client) -> Res<()> {
                 }
                 eprintln!("stream ended; reconnecting…");
             }
-            Err(ureq::Error::Status(code, _)) => return Err(format!("server refused the stream (HTTP {code})").into()),
+            Err(ureq::Error::Status(code, _)) => {
+                return Err(format!("server refused the stream (HTTP {code})").into());
+            }
             Err(e) => eprintln!("can't reach {}: {e}; retrying…", c.url),
         }
         thread::sleep(Duration::from_secs(2));
@@ -286,10 +732,16 @@ fn list(v: &Value) -> &[Value] {
     v.as_array().map_or(&[], Vec::as_slice)
 }
 
-fn join(v: &Value, prefix: &str) -> String {
+/// `["a", "b"]` -> `a, b`; `[3, 4]` with prefix `#` -> `#3, #4`
+fn listing(v: &Value, prefix: &str) -> String {
     list(v)
         .iter()
-        .map(|x| format!("{prefix}{}", x.as_str().map_or_else(|| x.to_string(), String::from)))
+        .map(|x| {
+            format!(
+                "{prefix}{}",
+                x.as_str().map_or_else(|| x.to_string(), String::from)
+            )
+        })
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -318,10 +770,53 @@ fn fmt_task(t: &Value) -> String {
     }
     out += &format!("] {}", str_of(&t["title"]));
     if !list(&t["paths"]).is_empty() {
-        out += &format!("  [{}]", join(&t["paths"], ""));
+        out += &format!("  [{}]", listing(&t["paths"], ""));
     }
     if !list(&t["blocked_by"]).is_empty() {
-        out += &format!("  (blocked by {})", join(&t["blocked_by"], "#"));
+        out += &format!("  (blocked by {})", listing(&t["blocked_by"], "#"));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tick_hook_merges_without_clobbering() {
+        let mut s = json!({
+            "env": { "A": "1" },
+            "hooks": {
+                "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "other" }] }],
+                "Stop": [{ "hooks": [{ "type": "command", "command": "bye" }] }]
+            }
+        });
+        assert!(!set_tick_hook(&mut s, Some("'/bin/papro' tick")).unwrap());
+        assert!(
+            set_tick_hook(&mut s, Some("'/new/papro' tick")).unwrap(),
+            "re-adding replaces"
+        );
+        let ups = s["hooks"]["UserPromptSubmit"].as_array().unwrap();
+        assert_eq!(ups.len(), 2, "other hook kept, ours not duplicated");
+        assert_eq!(ups[1]["hooks"][0]["command"], "'/new/papro' tick");
+        assert_eq!(s["env"]["A"], "1");
+
+        assert!(set_tick_hook(&mut s, None).unwrap());
+        assert_eq!(s["hooks"]["UserPromptSubmit"].as_array().unwrap().len(), 1);
+        assert_eq!(s["hooks"]["Stop"][0]["hooks"][0]["command"], "bye");
+
+        let mut only_ours = json!({});
+        set_tick_hook(&mut only_ours, Some("'/bin/papro' tick")).unwrap();
+        set_tick_hook(&mut only_ours, None).unwrap();
+        assert_eq!(
+            only_ours,
+            json!({}),
+            "removing the last hook leaves no empty husks"
+        );
+
+        assert!(
+            set_tick_hook(&mut json!({ "hooks": [] }), None).is_err(),
+            "odd shapes are refused, not overwritten"
+        );
+    }
 }
