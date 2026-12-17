@@ -28,24 +28,23 @@ const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS events    (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, actor TEXT NOT NULL,
                                       kind TEXT NOT NULL, text TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS messages  (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, sender TEXT NOT NULL,
-                                      recipient TEXT NOT NULL, body TEXT NOT NULL);
+                                      body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS cursors   (name TEXT PRIMARY KEY, last_msg INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS tasks     (id INTEGER PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL,
                                       status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'claimed', 'done')),
-                                      owner TEXT, created_by TEXT NOT NULL,
+                                      owner TEXT, paths TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL,
                                       created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS task_deps (task INTEGER NOT NULL, blocked_by INTEGER NOT NULL,
                                       PRIMARY KEY (task, blocked_by));
-CREATE TABLE IF NOT EXISTS leases    (path TEXT PRIMARY KEY, owner TEXT NOT NULL, note TEXT NOT NULL,
-                                      task INTEGER, ttl INTEGER NOT NULL, expires_at INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS presence  (name TEXT PRIMARY KEY, status TEXT NOT NULL DEFAULT '',
-                                      seen_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS seats     (name TEXT PRIMARY KEY, key TEXT NOT NULL UNIQUE,
+                                      status TEXT NOT NULL DEFAULT '', seen_at INTEGER NOT NULL);
 ";
 
-/// Tasks, plus the ids of unfinished tasks blocking each one (column 5).
+/// Tasks, plus the ids of unfinished tasks blocking each one (column 5) and their paths (column 6).
 const TASK_SQL: &str = "SELECT t.id, t.title, t.body, t.status, t.owner,
     (SELECT group_concat(d.blocked_by) FROM task_deps d JOIN tasks b ON b.id = d.blocked_by
-      WHERE d.task = t.id AND b.status != 'done')
+      WHERE d.task = t.id AND b.status != 'done'),
+    t.paths
   FROM tasks t";
 
 pub fn now() -> i64 {
@@ -141,14 +140,14 @@ fn router(state: AppState) -> Router {
     Router::new()
         .route("/events", get(h_events))
         .route("/events/stream", get(h_stream))
+        .route("/join", post(h_join))
+        .route("/leave", post(h_leave))
         .route("/messages", post(h_send))
         .route("/inbox", post(h_inbox))
         .route("/tasks", get(h_tasks).post(h_add))
         .route("/tasks/claim", post(h_claim))
         .route("/tasks/{id}/unclaim", post(h_unclaim))
         .route("/tasks/{id}/done", post(h_done))
-        .route("/locks", get(h_locks).post(h_lock))
-        .route("/locks/release", post(h_unlock))
         .route("/status", post(h_status))
         .route("/who", get(h_who))
         .route_layer(middleware::from_fn_with_state(state.clone(), auth))
@@ -165,7 +164,7 @@ struct TokenQuery {
 }
 
 /// Bearer token, or `?token=` for the browser's EventSource (which can't set headers).
-async fn auth(State(s): State<AppState>, req: Request, next: Next) -> Result<Response, ApiError> {
+async fn auth(State(s): State<AppState>, mut req: Request, next: Next) -> Result<Response, ApiError> {
     let given = req
         .headers()
         .get("authorization")
@@ -176,9 +175,11 @@ async fn auth(State(s): State<AppState>, req: Request, next: Next) -> Result<Res
     if !given.is_some_and(|g| same(&g, &s.token)) {
         return Err(fail(StatusCode::UNAUTHORIZED, "bad or missing token"));
     }
-    let user = req.headers().get("x-papro-user").and_then(|v| v.to_str().ok());
-    if let Some(u) = user.filter(|u| valid_name(u).is_ok()).map(str::to_string) {
-        s.run(|c| touch(c, &u))?;
+    let key = req.headers().get("x-papro-session").and_then(|v| v.to_str().ok()).map(str::to_string);
+    if let Some(key) = key {
+        if let Some(name) = s.run(|c| touch(c, &key))? {
+            req.extensions_mut().insert(User(name));
+        }
     }
     Ok(next.run(req).await)
 }
@@ -188,44 +189,98 @@ fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// The seat name behind this request's session key (set by `auth`).
+#[derive(Clone)]
 struct User(String);
 
 impl<S: Send + Sync> FromRequestParts<S> for User {
     type Rejection = ApiError;
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, ApiError> {
-        let name = parts.headers.get("x-papro-user").and_then(|v| v.to_str().ok()).unwrap_or_default();
-        Ok(User(valid_name(name)?.to_string()))
+        parts.extensions.get::<User>().cloned().ok_or_else(|| {
+            fail(
+                StatusCode::UNAUTHORIZED,
+                "this session hasn't joined (or its seat was reclaimed): run `papro join <name>`",
+            )
+        })
     }
 }
 
 fn valid_name(n: &str) -> Result<&str, ApiError> {
-    let ok = !n.is_empty()
-        && n.len() <= 32
-        && n != "all"
-        && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    let ok = !n.is_empty() && n.len() <= 32 && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
     if ok {
         Ok(n)
     } else {
-        Err(fail(
-            StatusCode::BAD_REQUEST,
-            format!("bad user name {n:?}: set PAPRO_USER to letters, digits, - or _ (not `all`)"),
-        ))
+        Err(fail(StatusCode::BAD_REQUEST, format!("bad name {n:?}: use letters, digits, - or _")))
     }
 }
 
-/// Mark the user as seen. Any activity also keeps their locks alive,
-/// so a laptop that goes to sleep lets its locks lapse on their own.
-fn touch(c: &Connection, name: &str) -> Result<(), ApiError> {
+fn new_key() -> Result<String, ApiError> {
+    use std::io::Read;
+    let mut b = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut b))
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("no randomness: {e}")))?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+
+/// Mark the seat behind `key` as seen and return its name.
+fn touch(c: &Connection, key: &str) -> Result<Option<String>, ApiError> {
+    let name = c
+        .query_row("UPDATE seats SET seen_at = ?2 WHERE key = ?1 RETURNING name", params![key, now()], |r| r.get(0))
+        .optional()?;
+    Ok(name)
+}
+
+// ---------- seats: exactly two, one per pairing session ----------
+
+#[derive(Deserialize)]
+struct JoinBody {
+    name: String,
+}
+
+/// Take a free seat, or reclaim your own by name (new key; the old one stops working).
+fn join(c: &Connection, b: &JoinBody) -> ApiResult {
+    let name = valid_name(b.name.trim())?;
+    let key = new_key()?;
     let t = now();
-    c.execute(
-        "INSERT INTO presence (name, seen_at) VALUES (?1, ?2) ON CONFLICT (name) DO UPDATE SET seen_at = ?2",
-        params![name, t],
+    let rejoin = c.execute("UPDATE seats SET key = ?1, seen_at = ?2 WHERE name = ?3", params![key, t, name])? > 0;
+    if !rejoin {
+        let taken = c
+            .prepare("SELECT name FROM seats ORDER BY name")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if taken.len() >= 2 {
+            return Err(fail(
+                StatusCode::CONFLICT,
+                format!(
+                    "both seats are taken ({}); rejoin as one of those names, or one of them runs `papro leave`",
+                    taken.join(" and ")
+                ),
+            ));
+        }
+        c.execute("INSERT INTO seats (name, key, seen_at) VALUES (?1, ?2, ?3)", params![name, key, t])?;
+    }
+    emit(c, name, "seat", if rejoin { "rejoined" } else { "joined" }.to_string())?;
+    Ok(json!({ "name": name, "key": key }))
+}
+
+/// Free your seat: tasks you'd claimed reopen, which frees their paths.
+fn leave(c: &Connection, u: &str) -> ApiResult {
+    c.execute("DELETE FROM seats WHERE name = ?1", [u])?;
+    let reopened = c.execute(
+        "UPDATE tasks SET status = 'open', owner = NULL, updated_at = ?2 WHERE owner = ?1 AND status = 'claimed'",
+        params![u, now()],
     )?;
-    c.execute(
-        "UPDATE leases SET expires_at = ?2 + ttl WHERE owner = ?1 AND expires_at > ?2",
-        params![name, t],
-    )?;
-    Ok(())
+    emit(c, u, "seat", format!("left ({reopened} claimed task(s) reopened)"))?;
+    Ok(json!({}))
+}
+
+async fn h_join(State(s): State<AppState>, Json(b): Json<JoinBody>) -> Reply {
+    s.run(|c| join(c, &b)).map(Json)
+}
+
+async fn h_leave(State(s): State<AppState>, User(u): User) -> Reply {
+    s.run(|c| leave(c, &u)).map(Json)
 }
 
 // ---------- events ----------
@@ -310,48 +365,34 @@ async fn h_stream(
 
 #[derive(Deserialize)]
 struct NewMessage {
-    to: String,
     body: String,
 }
 
+/// Messages always go to your partner: with two seats there's only one other inbox.
 fn send_message(c: &Connection, u: &str, b: &NewMessage) -> ApiResult {
     let body = b.body.trim();
     if body.is_empty() {
         return Err(fail(StatusCode::BAD_REQUEST, "message is empty"));
     }
-    if b.to != "all" {
-        let known = c.query_row("SELECT 1 FROM presence WHERE name = ?1", [&b.to], |_| Ok(())).optional()?;
-        if known.is_none() {
-            return Err(fail(
-                StatusCode::NOT_FOUND,
-                format!("unknown user {:?}; people show up once they've run any papro command", b.to),
-            ));
-        }
-    }
-    c.execute(
-        "INSERT INTO messages (ts, sender, recipient, body) VALUES (?1, ?2, ?3, ?4)",
-        params![now(), u, b.to, body],
-    )?;
+    c.execute("INSERT INTO messages (ts, sender, body) VALUES (?1, ?2, ?3)", params![now(), u, body])?;
     let id = c.last_insert_rowid();
-    emit(c, u, "message", format!("→ {}: {body}", b.to))?;
+    emit(c, u, "message", format!("says: {body}"))?;
     Ok(json!({ "id": id }))
 }
 
-/// Unread messages for `u` (direct, or broadcast by someone else); marks them read.
+/// Your partner's messages you haven't read yet; marks them read.
 fn read_inbox(c: &Connection, u: &str) -> ApiResult {
     let last: i64 = c
         .query_row("SELECT last_msg FROM cursors WHERE name = ?1", [u], |r| r.get(0))
         .optional()?
         .unwrap_or(0);
-    let mut st = c.prepare(
-        "SELECT id, ts, sender, recipient, body FROM messages
-          WHERE id > ?1 AND (recipient = ?2 OR (recipient = 'all' AND sender != ?2)) ORDER BY id",
-    )?;
+    let mut st =
+        c.prepare("SELECT id, ts, sender, body FROM messages WHERE id > ?1 AND sender != ?2 ORDER BY id")?;
     let msgs = st
         .query_map(params![last, u], |r| {
             Ok(json!({
-                "id": r.get::<_, i64>(0)?, "ts": r.get::<_, i64>(1)?, "sender": r.get::<_, String>(2)?,
-                "recipient": r.get::<_, String>(3)?, "body": r.get::<_, String>(4)?,
+                "id": r.get::<_, i64>(0)?, "ts": r.get::<_, i64>(1)?,
+                "sender": r.get::<_, String>(2)?, "body": r.get::<_, String>(3)?,
             }))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -380,6 +421,7 @@ fn task_row(r: &Row) -> rusqlite::Result<Value> {
     Ok(json!({
         "id": r.get::<_, i64>(0)?, "title": r.get::<_, String>(1)?, "body": r.get::<_, String>(2)?,
         "status": r.get::<_, String>(3)?, "owner": r.get::<_, Option<String>>(4)?, "blocked_by": blocked,
+        "paths": r.get::<_, String>(6)?.lines().collect::<Vec<_>>(),
     }))
 }
 
@@ -407,6 +449,9 @@ struct NewTask {
     /// Tasks that must be done before this one can be claimed.
     #[serde(default)]
     after: Vec<i64>,
+    /// Files or areas the task will edit; held while it's claimed.
+    #[serde(default)]
+    paths: Vec<String>,
 }
 
 fn add_task(c: &Connection, u: &str, b: &NewTask) -> ApiResult {
@@ -417,10 +462,11 @@ fn add_task(c: &Connection, u: &str, b: &NewTask) -> ApiResult {
     for dep in &b.after {
         get_task(c, *dep)?;
     }
+    let paths = merge_paths(vec![], &b.paths)?.join("\n");
     let t = now();
     c.execute(
-        "INSERT INTO tasks (title, body, created_by, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)",
-        params![title, b.body.trim(), u, t],
+        "INSERT INTO tasks (title, body, paths, created_by, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+        params![title, b.body.trim(), paths, u, t],
     )?;
     let id = c.last_insert_rowid();
     for dep in &b.after {
@@ -430,35 +476,54 @@ fn add_task(c: &Connection, u: &str, b: &NewTask) -> ApiResult {
     get_task(c, id)
 }
 
-/// Claim task `id`, or with no id the lowest-numbered open task that isn't blocked.
-/// Runs under the global lock, so two people claiming at once can't both win.
-fn claim(c: &Connection, u: &str, id: Option<i64>) -> ApiResult {
+/// Claim task `id`, or with no id the lowest-numbered open task that isn't blocked and
+/// doesn't clash with your partner's paths. `extra` paths are added to the task; claiming
+/// your own task again with more paths is how you widen what it covers.
+/// Runs under the global lock, so two sessions claiming at once can't both win.
+fn claim(c: &Connection, u: &str, id: Option<i64>, extra: &[String]) -> ApiResult {
+    let theirs = query_tasks(c, "WHERE t.status = 'claimed' AND t.owner != ?1", [u])?;
     let id = match id {
         Some(id) => id,
-        None => query_tasks(c, "WHERE t.status = 'open' ORDER BY t.id", [])?
-            .into_iter()
-            .find(|t| hash_ids(&t["blocked_by"]).is_empty())
-            .and_then(|t| t["id"].as_i64())
-            .ok_or_else(|| fail(StatusCode::NOT_FOUND, "no open, unblocked tasks"))?,
+        None => {
+            let mut free = None;
+            for t in query_tasks(c, "WHERE t.status = 'open' ORDER BY t.id", [])? {
+                if hash_ids(&t["blocked_by"]).is_empty() && clash(&theirs, &merge_paths(task_paths(&t), extra)?).is_none() {
+                    free = t["id"].as_i64();
+                    break;
+                }
+            }
+            free.ok_or_else(|| fail(StatusCode::NOT_FOUND, "no open task that's unblocked and clear of your partner's paths"))?
+        }
     };
     let t = get_task(c, id)?;
-    match (str_of(&t["status"]), t["owner"].as_str()) {
+    let mine = match (str_of(&t["status"]), t["owner"].as_str()) {
         ("done", _) => return Err(fail(StatusCode::CONFLICT, format!("task #{id} is already done"))),
-        ("claimed", Some(o)) if o == u => return Ok(t),
+        ("claimed", Some(o)) if o == u => true,
         ("claimed", Some(o)) => {
             return Err(fail(StatusCode::CONFLICT, format!("task #{id} is already claimed by {o}")));
         }
-        _ => {}
-    }
+        _ => false,
+    };
     let blocked = hash_ids(&t["blocked_by"]);
-    if !blocked.is_empty() {
+    if !mine && !blocked.is_empty() {
         return Err(fail(StatusCode::CONFLICT, format!("task #{id} is blocked by {blocked}")));
     }
+    let before = task_paths(&t);
+    let paths = merge_paths(before.clone(), extra)?;
+    if let Some(why) = clash(&theirs, &paths) {
+        return Err(fail(StatusCode::CONFLICT, why));
+    }
     c.execute(
-        "UPDATE tasks SET status = 'claimed', owner = ?1, updated_at = ?2 WHERE id = ?3",
-        params![u, now(), id],
+        "UPDATE tasks SET status = 'claimed', owner = ?1, paths = ?2, updated_at = ?3 WHERE id = ?4",
+        params![u, paths.join("\n"), now(), id],
     )?;
-    emit(c, u, "task", format!("claimed task #{id}: {}", str_of(&t["title"])))?;
+    let title = str_of(&t["title"]);
+    if !mine {
+        let covers = if paths.is_empty() { String::new() } else { format!(" [{}]", paths.join(", ")) };
+        emit(c, u, "task", format!("claimed task #{id}: {title}{covers}"))?;
+    } else if paths.len() > before.len() {
+        emit(c, u, "task", format!("task #{id} now also covers {}", paths[before.len()..].join(", ")))?;
+    }
     get_task(c, id)
 }
 
@@ -471,12 +536,11 @@ fn unclaim(c: &Connection, u: &str, id: i64) -> ApiResult {
         "UPDATE tasks SET status = 'open', owner = NULL, updated_at = ?1 WHERE id = ?2",
         params![now(), id],
     )?;
-    c.execute("DELETE FROM leases WHERE task = ?1", [id])?;
     emit(c, u, "task", format!("gave back task #{id}: {}", str_of(&t["title"])))?;
     get_task(c, id)
 }
 
-/// Mark done, release the task's locks, and announce any tasks it was holding up.
+/// Mark done (which frees its paths) and announce any tasks it was holding up.
 fn finish(c: &Connection, u: &str, id: i64) -> ApiResult {
     let t = get_task(c, id)?;
     if t["status"] == "done" {
@@ -489,7 +553,6 @@ fn finish(c: &Connection, u: &str, id: i64) -> ApiResult {
         "UPDATE tasks SET status = 'done', owner = ?1, updated_at = ?2 WHERE id = ?3",
         params![u, now(), id],
     )?;
-    c.execute("DELETE FROM leases WHERE task = ?1", [id])?;
     emit(c, u, "task", format!("finished task #{id}: {}", str_of(&t["title"])))?;
     let waiting = query_tasks(
         c,
@@ -511,6 +574,8 @@ struct TasksQuery {
 #[derive(Deserialize)]
 struct ClaimBody {
     id: Option<i64>,
+    #[serde(default)]
+    paths: Vec<String>,
 }
 
 async fn h_tasks(State(s): State<AppState>, Query(q): Query<TasksQuery>) -> Reply {
@@ -523,7 +588,7 @@ async fn h_add(State(s): State<AppState>, User(u): User, Json(b): Json<NewTask>)
 }
 
 async fn h_claim(State(s): State<AppState>, User(u): User, Json(b): Json<ClaimBody>) -> Reply {
-    s.run(|c| claim(c, &u, b.id)).map(Json)
+    s.run(|c| claim(c, &u, b.id, &b.paths)).map(Json)
 }
 
 async fn h_unclaim(State(s): State<AppState>, User(u): User, Path(id): Path<i64>) -> Reply {
@@ -534,13 +599,13 @@ async fn h_done(State(s): State<AppState>, User(u): User, Path(id): Path<i64>) -
     s.run(|c| finish(c, &u, id)).map(Json)
 }
 
-// ---------- locks (leases that expire unless their owner stays active) ----------
+// ---------- paths: what a claimed task may edit ----------
 
 /// Repo-relative path or area name, without leading `./` or trailing `/`.
 fn norm(p: &str) -> Result<String, ApiError> {
     let p = p.trim().trim_start_matches("./").trim_end_matches('/');
-    if p.is_empty() {
-        Err(fail(StatusCode::BAD_REQUEST, "lock path is empty"))
+    if p.is_empty() || p.contains('\n') {
+        Err(fail(StatusCode::BAD_REQUEST, format!("bad path {p:?}")))
     } else {
         Ok(p.to_string())
     }
@@ -552,106 +617,35 @@ fn overlaps(a: &str, b: &str) -> bool {
     a == b || under(a, b) || under(b, a)
 }
 
-fn leases(c: &Connection) -> rusqlite::Result<Vec<Value>> {
-    let t = now();
-    let mut st =
-        c.prepare("SELECT path, owner, note, task, expires_at FROM leases WHERE expires_at > ?1 ORDER BY path")?;
-    let rows = st
-        .query_map([t], |r| {
-            Ok(json!({
-                "path": r.get::<_, String>(0)?, "owner": r.get::<_, String>(1)?, "note": r.get::<_, String>(2)?,
-                "task": r.get::<_, Option<i64>>(3)?, "expires_in": r.get::<_, i64>(4)? - t,
-            }))
-        })?
-        .collect();
-    rows
+fn task_paths(t: &Value) -> Vec<String> {
+    t["paths"].as_array().into_iter().flatten().map(|p| str_of(p).to_string()).collect()
 }
 
-#[derive(Deserialize)]
-struct LockBody {
-    path: String,
-    #[serde(default)]
-    note: String,
-    ttl_min: Option<i64>,
-    task: Option<i64>,
-}
-
-/// Take a lock, or renew one you hold. Fails if someone else holds an overlapping path.
-fn lock(c: &Connection, u: &str, b: &LockBody) -> ApiResult {
-    let path = norm(&b.path)?;
-    let note = b.note.trim();
-    let ttl = b.ttl_min.unwrap_or(30).clamp(1, 24 * 60) * 60;
-    if let Some(id) = b.task {
-        get_task(c, id)?;
+/// Normalised `extra` added to `base`, without duplicates.
+fn merge_paths(mut base: Vec<String>, extra: &[String]) -> Result<Vec<String>, ApiError> {
+    for p in extra {
+        let p = norm(p)?;
+        if !base.contains(&p) {
+            base.push(p);
+        }
     }
-    let t = now();
-    c.execute("DELETE FROM leases WHERE expires_at <= ?1", [t])?;
-    let held = leases(c)?;
-    if let Some(l) = held.iter().find(|l| l["owner"] != u && overlaps(str_of(&l["path"]), &path)) {
-        let why = if str_of(&l["note"]).is_empty() { String::new() } else { format!(" ({})", str_of(&l["note"])) };
-        return Err(fail(
-            StatusCode::CONFLICT,
-            format!("{} is locked by {}{why}", str_of(&l["path"]), str_of(&l["owner"])),
-        ));
-    }
-    let renewing = held.iter().any(|l| l["path"] == path.as_str());
-    c.execute(
-        "INSERT INTO leases (path, owner, note, task, ttl, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-         ON CONFLICT (path) DO UPDATE SET
-           note = CASE WHEN excluded.note = '' THEN note ELSE excluded.note END,
-           task = coalesce(excluded.task, task), ttl = excluded.ttl, expires_at = excluded.expires_at",
-        params![path, u, note, b.task, ttl, t + ttl],
-    )?;
-    if !renewing {
-        let why = if note.is_empty() { String::new() } else { format!(" ({note})") };
-        emit(c, u, "lock", format!("locked {path}{why}"))?;
-    }
-    Ok(json!({ "path": path, "expires_in": ttl }))
+    Ok(base)
 }
 
-#[derive(Deserialize)]
-struct UnlockBody {
-    path: String,
-    #[serde(default)]
-    force: bool,
-}
-
-fn unlock(c: &Connection, u: &str, b: &UnlockBody) -> ApiResult {
-    let path = norm(&b.path)?;
-    let owner: String = c
-        .query_row(
-            "SELECT owner FROM leases WHERE path = ?1 AND expires_at > ?2",
-            params![path, now()],
-            |r| r.get(0),
-        )
-        .optional()?
-        .ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("{path} is not locked")))?;
-    if owner != u && !b.force {
-        return Err(fail(
-            StatusCode::CONFLICT,
-            format!("{path} is locked by {owner}; use --force to remove it anyway"),
-        ));
-    }
-    c.execute("DELETE FROM leases WHERE path = ?1", [&path])?;
-    let text = if owner == u {
-        format!("unlocked {path}")
-    } else {
-        format!("force-unlocked {path} (was held by {owner})")
-    };
-    emit(c, u, "lock", text)?;
-    Ok(json!({ "path": path }))
-}
-
-async fn h_locks(State(s): State<AppState>) -> Reply {
-    s.run(|c| Ok(Value::from(leases(c)?))).map(Json)
-}
-
-async fn h_lock(State(s): State<AppState>, User(u): User, Json(b): Json<LockBody>) -> Reply {
-    s.run(|c| lock(c, &u, &b)).map(Json)
-}
-
-async fn h_unlock(State(s): State<AppState>, User(u): User, Json(b): Json<UnlockBody>) -> Reply {
-    s.run(|c| unlock(c, &u, &b)).map(Json)
+/// Why `paths` can't be claimed: the first overlap with a task in `theirs`.
+fn clash(theirs: &[Value], paths: &[String]) -> Option<String> {
+    theirs.iter().find_map(|t| {
+        task_paths(t).into_iter().find_map(|held| {
+            paths.iter().find(|p| overlaps(p, &held)).map(|p| {
+                format!(
+                    "{p} overlaps {held} in task #{} ({}: {})",
+                    t["id"],
+                    str_of(&t["owner"]),
+                    str_of(&t["title"])
+                )
+            })
+        })
+    })
 }
 
 // ---------- presence ----------
@@ -663,32 +657,26 @@ struct StatusBody {
 
 fn set_status(c: &Connection, u: &str, b: &StatusBody) -> ApiResult {
     let text = b.text.trim();
-    c.execute(
-        "INSERT INTO presence (name, status, seen_at) VALUES (?1, ?2, ?3)
-         ON CONFLICT (name) DO UPDATE SET status = ?2",
-        params![u, text, now()],
-    )?;
+    c.execute("UPDATE seats SET status = ?1 WHERE name = ?2", params![text, u])?;
     emit(c, u, "status", format!("status: {text}"))?;
     Ok(json!({ "status": text }))
 }
 
-/// Everyone seen so far, with their status, claimed tasks and locks.
+/// Both seats, with status, claimed tasks and the paths those tasks hold.
 fn who(c: &Connection) -> ApiResult {
     let t = now();
-    let locks = leases(c)?;
     let tasks = query_tasks(c, "WHERE t.status = 'claimed' ORDER BY t.id", [])?;
-    let mut st = c.prepare("SELECT name, status, seen_at FROM presence ORDER BY seen_at DESC")?;
+    let mut st = c.prepare("SELECT name, status, seen_at FROM seats ORDER BY name")?;
     let people = st
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mine = |rows: &[Value], name: &str, key: &str| {
-        rows.iter().filter(|x| x["owner"] == name).map(|x| x[key].clone()).collect::<Vec<_>>()
-    };
     let out = people
         .into_iter()
         .map(|(name, status, seen)| {
-            let (my_tasks, my_locks) = (mine(&tasks, &name, "id"), mine(&locks, &name, "path"));
-            json!({ "name": name, "status": status, "seen_ago": t - seen, "tasks": my_tasks, "locks": my_locks })
+            let mine: Vec<&Value> = tasks.iter().filter(|x| x["owner"] == name.as_str()).collect();
+            let ids: Vec<Value> = mine.iter().map(|x| x["id"].clone()).collect();
+            let paths: Vec<String> = mine.iter().flat_map(|x| task_paths(x)).collect();
+            json!({ "name": name, "status": status, "seen_ago": t - seen, "tasks": ids, "paths": paths })
         })
         .collect::<Vec<_>>();
     Ok(Value::from(out))
@@ -706,13 +694,14 @@ async fn h_who(State(s): State<AppState>) -> Reply {
 mod tests {
     use super::*;
 
-    fn task(c: &Connection, title: &str, after: Vec<i64>) -> i64 {
-        let b = NewTask { title: title.into(), body: String::new(), after };
+    fn task(c: &Connection, title: &str, after: Vec<i64>, paths: &[&str]) -> i64 {
+        let paths = paths.iter().map(|p| p.to_string()).collect();
+        let b = NewTask { title: title.into(), body: String::new(), after, paths };
         add_task(c, "ryan", &b).unwrap()["id"].as_i64().unwrap()
     }
 
-    fn lock_as(c: &Connection, u: &str, path: &str) -> ApiResult {
-        lock(c, u, &LockBody { path: path.into(), note: String::new(), ttl_min: None, task: None })
+    fn seat(c: &Connection, name: &str) -> Result<String, ApiError> {
+        join(c, &JoinBody { name: name.into() }).map(|v| str_of(&v["key"]).to_string())
     }
 
     #[test]
@@ -727,44 +716,61 @@ mod tests {
     #[test]
     fn claiming_and_blocking() {
         let c = open(":memory:").unwrap();
-        let a = task(&c, "schema", vec![]);
-        let b = task(&c, "migrations", vec![a]);
-        assert!(claim(&c, "sam", Some(b)).is_err(), "blocked task can't be claimed");
-        assert_eq!(claim(&c, "sam", None).unwrap()["id"], a, "next skips blocked tasks");
-        assert!(claim(&c, "ryan", Some(a)).is_err(), "can't take someone else's task");
+        let a = task(&c, "schema", vec![], &[]);
+        let b = task(&c, "migrations", vec![a], &[]);
+        assert!(claim(&c, "sam", Some(b), &[]).is_err(), "blocked task can't be claimed");
+        assert_eq!(claim(&c, "sam", None, &[]).unwrap()["id"], a, "next skips blocked tasks");
+        assert!(claim(&c, "ryan", Some(a), &[]).is_err(), "can't take someone else's task");
         assert!(finish(&c, "ryan", a).is_err(), "can't finish someone else's task");
         finish(&c, "sam", a).unwrap();
-        assert_eq!(claim(&c, "ryan", None).unwrap()["id"], b, "finishing unblocks");
-        assert!(claim(&c, "sam", None).is_err(), "nothing left");
+        assert_eq!(claim(&c, "ryan", None, &[]).unwrap()["id"], b, "finishing unblocks");
+        assert!(claim(&c, "sam", None, &[]).is_err(), "nothing left");
     }
 
     #[test]
-    fn locks_conflict_and_release_with_task() {
+    fn claimed_paths_conflict() {
         let c = open(":memory:").unwrap();
-        lock_as(&c, "ryan", "./src/db/").unwrap();
-        assert!(lock_as(&c, "sam", "src/db/schema.rs").is_err(), "overlap is a conflict");
-        assert!(lock_as(&c, "sam", "src").is_err(), "parent overlaps too");
-        lock_as(&c, "sam", "src/api").unwrap();
-        lock_as(&c, "ryan", "src/db").unwrap(); // renewing your own is fine
-        assert!(unlock(&c, "sam", &UnlockBody { path: "src/db".into(), force: false }).is_err());
+        let schema = task(&c, "schema", vec![], &["./src/db/"]);
+        let pool = task(&c, "pool", vec![], &["src/db/pool.rs"]);
+        let api = task(&c, "api", vec![], &["src/api"]);
+        claim(&c, "ryan", Some(schema), &[]).unwrap();
+        assert!(claim(&c, "sam", Some(pool), &[]).is_err(), "inside ryan's src/db");
+        assert_eq!(claim(&c, "sam", None, &[]).unwrap()["id"], api, "next skips clashing tasks");
+        assert!(claim(&c, "sam", Some(api), &["src/db/x.rs".into()]).is_err(), "can't widen into partner's paths");
+        claim(&c, "ryan", Some(schema), &["src/models".into()]).unwrap(); // widen your own
+        assert_eq!(task_paths(&get_task(&c, schema).unwrap()), ["src/db", "src/models"]);
+        assert!(claim(&c, "sam", Some(api), &["src/models/user.rs".into()]).is_err());
+        finish(&c, "ryan", schema).unwrap();
+        assert!(claim(&c, "sam", Some(pool), &[]).is_ok(), "done frees paths");
+    }
 
-        let t = task(&c, "api", vec![]);
-        claim(&c, "sam", Some(t)).unwrap();
-        lock(&c, "sam", &LockBody { path: "src/web".into(), note: String::new(), ttl_min: None, task: Some(t) })
-            .unwrap();
-        finish(&c, "sam", t).unwrap();
-        assert!(lock_as(&c, "ryan", "src/web").is_ok(), "done task released its lock");
+    #[test]
+    fn two_seats_only() {
+        let c = open(":memory:").unwrap();
+        let ryan = seat(&c, "ryan").unwrap();
+        seat(&c, "sam").unwrap();
+        assert!(seat(&c, "third").is_err(), "no third seat");
+        let ryan2 = seat(&c, "ryan").unwrap();
+        assert_eq!(touch(&c, &ryan).unwrap(), None, "reclaiming a seat retires the old key");
+        assert_eq!(touch(&c, &ryan2).unwrap().as_deref(), Some("ryan"));
+
+        let mine = task(&c, "x", vec![], &["src"]);
+        let other = task(&c, "y", vec![], &["src/lib.rs"]);
+        claim(&c, "sam", Some(mine), &[]).unwrap();
+        leave(&c, "sam").unwrap();
+        assert_eq!(get_task(&c, mine).unwrap()["status"], "open", "leaving reopens claimed tasks");
+        assert!(claim(&c, "ryan", Some(other), &[]).is_ok(), "...which frees their paths");
+        assert!(seat(&c, "third").is_ok(), "seat is free again");
     }
 
     #[test]
     fn inbox_marks_read() {
         let c = open(":memory:").unwrap();
-        touch(&c, "sam").unwrap();
-        send_message(&c, "ryan", &NewMessage { to: "sam".into(), body: "hi".into() }).unwrap();
-        send_message(&c, "ryan", &NewMessage { to: "all".into(), body: "yo".into() }).unwrap();
-        assert!(send_message(&c, "ryan", &NewMessage { to: "nobody".into(), body: "x".into() }).is_err());
+        send_message(&c, "ryan", &NewMessage { body: "hi".into() }).unwrap();
+        send_message(&c, "ryan", &NewMessage { body: "yo".into() }).unwrap();
+        assert!(send_message(&c, "ryan", &NewMessage { body: "  ".into() }).is_err());
         assert_eq!(read_inbox(&c, "sam").unwrap().as_array().unwrap().len(), 2);
         assert_eq!(read_inbox(&c, "sam").unwrap().as_array().unwrap().len(), 0);
-        assert_eq!(read_inbox(&c, "ryan").unwrap().as_array().unwrap().len(), 0, "own broadcast skipped");
+        assert_eq!(read_inbox(&c, "ryan").unwrap().as_array().unwrap().len(), 0, "own messages skipped");
     }
 }

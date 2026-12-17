@@ -5,14 +5,16 @@ use serde_json::{Value, json};
 use server::{now, str_of};
 use std::{
     error::Error,
+    fs,
     io::{BufRead, BufReader},
+    path::PathBuf,
     thread,
     time::Duration,
 };
 
 type Res<T> = Result<T, Box<dyn Error>>;
 
-/// Shared inbox, task board and locks for two people (and their Claude sessions) pairing on one codebase.
+/// Inbox and task board for a pair: two sessions working on one codebase.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
@@ -22,9 +24,6 @@ struct Cli {
     /// Shared secret; the server requires it on every request
     #[arg(long, env = "PAPRO_TOKEN", global = true, hide_env_values = true)]
     token: Option<String>,
-    /// Your name, e.g. ryan
-    #[arg(long, env = "PAPRO_USER", global = true)]
-    user: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -38,13 +37,16 @@ enum Cmd {
         #[arg(long, default_value = "papro.db")]
         db: String,
     },
-    /// Send a message to a person, or to `all`
+    /// Take one of the two seats under a name you pick (once per session)
+    Join { name: String },
+    /// Give up your seat: reopens your claimed tasks, freeing their paths
+    Leave,
+    /// Message your partner
     Send {
-        to: String,
         #[arg(required = true, num_args = 1..)]
         body: Vec<String>,
     },
-    /// Show unread messages and mark them read
+    /// Show your partner's unread messages and mark them read
     Inbox,
     /// Add a task
     Add {
@@ -55,39 +57,26 @@ enum Cmd {
         /// Task ids that must be done first, e.g. --after 3,4
         #[arg(long, value_delimiter = ',')]
         after: Vec<i64>,
+        /// Repo-relative files or areas it will edit, e.g. --paths src/db,src/api.rs
+        #[arg(long, value_delimiter = ',')]
+        paths: Vec<String>,
     },
     /// List tasks (open and claimed; --all includes done)
     Tasks {
         #[arg(long)]
         all: bool,
     },
-    /// Claim a task; with no id, claims the next unblocked one
-    Claim { id: Option<i64> },
+    /// Claim a task; with no id, the next one that's unblocked and clear of your partner's paths.
+    /// Paths are held while you have it; re-claim your own task with --paths to widen it
+    Claim {
+        id: Option<i64>,
+        #[arg(long, value_delimiter = ',')]
+        paths: Vec<String>,
+    },
     /// Give a claimed task back
     Unclaim { id: i64 },
-    /// Mark a task done (releases locks tied to it)
+    /// Mark a task done (frees its paths)
     Done { id: i64 },
-    /// Lock a repo-relative path or area; renews it if you already hold it
-    Lock {
-        path: String,
-        #[arg(long, default_value = "")]
-        note: String,
-        /// Minutes until it lapses if you go quiet (any papro command renews it)
-        #[arg(long, default_value_t = 30)]
-        ttl: i64,
-        /// Release automatically when this task is done
-        #[arg(long)]
-        task: Option<i64>,
-    },
-    /// Release a lock
-    Unlock {
-        path: String,
-        /// Remove someone else's lock
-        #[arg(long)]
-        force: bool,
-    },
-    /// List active locks
-    Locks,
     /// Say what you're working on
     Status {
         #[arg(required = true, num_args = 1..)]
@@ -113,12 +102,38 @@ fn main() {
 
 fn run(cli: Cli) -> Res<()> {
     let token = cli.token.filter(|t| !t.is_empty()).ok_or("PAPRO_TOKEN is not set")?;
-    let c = Client { url: cli.url.trim_end_matches('/').to_string(), token, user: cli.user.unwrap_or_default() };
+    let session = load_session();
+    let c = Client {
+        url: cli.url.trim_end_matches('/').to_string(),
+        token,
+        key: str_of(&session["key"]).to_string(),
+    };
     match cli.cmd {
         Cmd::Serve { addr, db } => return server::serve(&addr, &db, &c.token),
-        Cmd::Send { to, body } => {
-            c.post("/messages", json!({ "to": to, "body": body.join(" ") }))?;
-            println!("sent to {to}");
+        Cmd::Join { name } => {
+            if !session.is_null() {
+                let me = str_of(&session["name"]);
+                return Err(format!("this session already joined as {me}; `papro leave` first").into());
+            }
+            let s = c.post("/join", json!({ "name": name }))?;
+            let path = session_path();
+            if let Some(dir) = path.parent() {
+                fs::create_dir_all(dir)?;
+            }
+            fs::write(&path, s.to_string())?;
+            println!("joined as {}", str_of(&s["name"]));
+        }
+        Cmd::Leave => {
+            let res = c.post("/leave", json!({}));
+            let _ = fs::remove_file(session_path()); // forget the seat locally even if the server already did
+            match res {
+                Ok(_) => println!("left; your seat is free"),
+                Err(e) => println!("cleared this session's seat ({e})"),
+            }
+        }
+        Cmd::Send { body } => {
+            c.post("/messages", json!({ "body": body.join(" ") }))?;
+            println!("sent");
         }
         Cmd::Inbox => {
             let msgs = c.post("/inbox", json!({}))?;
@@ -126,12 +141,11 @@ fn run(cli: Cli) -> Res<()> {
                 println!("no new messages");
             }
             for m in list(&msgs) {
-                let (from, to, body) = (str_of(&m["sender"]), str_of(&m["recipient"]), str_of(&m["body"]));
-                println!("[{} ago] {from} → {to}: {body}", ago(&m["ts"]));
+                println!("[{} ago] {}: {}", ago(&m["ts"]), str_of(&m["sender"]), str_of(&m["body"]));
             }
         }
-        Cmd::Add { title, body, after } => {
-            let t = c.post("/tasks", json!({ "title": title, "body": body, "after": after }))?;
+        Cmd::Add { title, body, after, paths } => {
+            let t = c.post("/tasks", json!({ "title": title, "body": body, "after": after, "paths": paths }))?;
             println!("added {}", fmt_task(&t));
         }
         Cmd::Tasks { all } => {
@@ -143,8 +157,8 @@ fn run(cli: Cli) -> Res<()> {
                 println!("{}", fmt_task(t));
             }
         }
-        Cmd::Claim { id } => {
-            let t = c.post("/tasks/claim", json!({ "id": id }))?;
+        Cmd::Claim { id, paths } => {
+            let t = c.post("/tasks/claim", json!({ "id": id, "paths": paths }))?;
             println!("claimed {}", fmt_task(&t));
             if !str_of(&t["body"]).is_empty() {
                 println!("{}", str_of(&t["body"]));
@@ -158,35 +172,6 @@ fn run(cli: Cli) -> Res<()> {
             c.post(&format!("/tasks/{id}/done"), json!({}))?;
             println!("task #{id} done");
         }
-        Cmd::Lock { path, note, ttl, task } => {
-            let l = c.post("/locks", json!({ "path": path, "note": note, "ttl_min": ttl, "task": task }))?;
-            println!("locked {} ({ttl}m, renewed by any papro command you run)", str_of(&l["path"]));
-        }
-        Cmd::Unlock { path, force } => {
-            c.post("/locks/release", json!({ "path": path, "force": force }))?;
-            println!("unlocked {path}");
-        }
-        Cmd::Locks => {
-            let locks = c.get("/locks")?;
-            if list(&locks).is_empty() {
-                println!("no locks");
-            }
-            for l in list(&locks) {
-                let mut line = format!(
-                    "{}  {}  {} left",
-                    str_of(&l["path"]),
-                    str_of(&l["owner"]),
-                    dur(l["expires_in"].as_i64().unwrap_or(0))
-                );
-                if let Some(t) = l["task"].as_i64() {
-                    line += &format!("  task #{t}");
-                }
-                if !str_of(&l["note"]).is_empty() {
-                    line += &format!("  — {}", str_of(&l["note"]));
-                }
-                println!("{line}");
-            }
-        }
         Cmd::Status { text } => {
             c.post("/status", json!({ "text": text.join(" ") }))?;
             println!("status set");
@@ -194,16 +179,17 @@ fn run(cli: Cli) -> Res<()> {
         Cmd::Who => {
             let people = c.get("/who")?;
             if list(&people).is_empty() {
-                println!("nobody yet");
+                println!("nobody has joined yet");
             }
             for p in list(&people) {
                 let seen = dur(p["seen_ago"].as_i64().unwrap_or(0));
-                println!("{}  (seen {seen} ago)  {}", str_of(&p["name"]), str_of(&p["status"]));
+                let you = if p["name"] == session["name"] { " (you)" } else { "" };
+                println!("{}{you}  (seen {seen} ago)  {}", str_of(&p["name"]), str_of(&p["status"]));
                 if !list(&p["tasks"]).is_empty() {
                     println!("    tasks: {}", join(&p["tasks"], "#"));
                 }
-                if !list(&p["locks"]).is_empty() {
-                    println!("    locks: {}", join(&p["locks"], ""));
+                if !list(&p["paths"]).is_empty() {
+                    println!("    paths: {}", join(&p["paths"], ""));
                 }
             }
         }
@@ -217,17 +203,29 @@ fn run(cli: Cli) -> Res<()> {
     Ok(())
 }
 
+/// Where this session keeps its seat key. One file per machine; override with PAPRO_SESSION_FILE.
+fn session_path() -> PathBuf {
+    std::env::var_os("PAPRO_SESSION_FILE").map(PathBuf::from).unwrap_or_else(|| {
+        PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".papro/session.json")
+    })
+}
+
+/// `{"name", "key"}` from `papro join`, or Null if this session hasn't joined.
+fn load_session() -> Value {
+    fs::read_to_string(session_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
 struct Client {
     url: String,
     token: String,
-    user: String,
+    key: String,
 }
 
 impl Client {
     fn request(&self, method: &str, path: &str) -> ureq::Request {
         let req = ureq::request(method, &format!("{}{path}", self.url))
             .set("Authorization", &format!("Bearer {}", self.token));
-        if self.user.is_empty() { req } else { req.set("X-Papro-User", &self.user) }
+        if self.key.is_empty() { req } else { req.set("X-Papro-Session", &self.key) }
     }
 
     fn send(&self, method: &str, path: &str, body: Option<Value>) -> Res<Value> {
@@ -319,6 +317,9 @@ fn fmt_task(t: &Value) -> String {
         out += &format!(" {o}");
     }
     out += &format!("] {}", str_of(&t["title"]));
+    if !list(&t["paths"]).is_empty() {
+        out += &format!("  [{}]", join(&t["paths"], ""));
+    }
     if !list(&t["blocked_by"]).is_empty() {
         out += &format!("  (blocked by {})", join(&t["blocked_by"], "#"));
     }
