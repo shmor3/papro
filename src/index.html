@@ -28,17 +28,22 @@
 <script>
   const project = new URLSearchParams(location.search).get('project'); // e.g. ?project=papro; without it, every project
   document.getElementById('scope').textContent = project ? `project: ${project}` : 'all projects';
+  // A server started with --token needs it. It can come after # (#token=...), which browsers
+  // never send, and goes only in an Authorization header, so it stays out of every log.
+  const hash = new URLSearchParams(location.hash.slice(1));
+  if (hash.has('token')) {
+    localStorage.paproToken = hash.get('token');
+    history.replaceState(null, '', location.pathname + location.search);
+  }
+  let token = localStorage.paproToken || '';
+
   const log = document.getElementById('log');
   const state = document.getElementById('state');
   const hues = {};
   const hue = name => hues[name] ??= (Object.keys(hues).length * 137) % 360;
+  const setState = (text, live) => { state.textContent = text; state.className = live ? 'live' : ''; };
 
-  // EventSource reconnects on its own and resends Last-Event-ID, so nothing is missed or repeated.
-  const es = new EventSource('events/stream' + (project ? '?project=' + encodeURIComponent(project) : ''));
-  es.onopen = () => { state.textContent = 'live'; state.className = 'live'; };
-  es.onerror = () => { state.textContent = 'reconnecting…'; state.className = ''; };
-  es.onmessage = msg => {
-    const e = JSON.parse(msg.data);
+  function show(e) {
     const atBottom = innerHeight + scrollY >= document.body.scrollHeight - 40;
     const row = document.createElement('div');
     row.className = 'row ' + e.kind;
@@ -52,7 +57,48 @@
     }
     log.append(row);
     if (atBottom) scrollTo(0, document.body.scrollHeight);
-  };
+  }
+
+  // Server-sent events over fetch (EventSource can't send a header); reconnects and resumes.
+  async function stream() {
+    let last = null;
+    for (;;) {
+      try {
+        const q = new URLSearchParams();
+        if (project) q.set('project', project);
+        if (last !== null) q.set('since', last);
+        const res = await fetch('events/stream?' + q, token ? { headers: { Authorization: 'Bearer ' + token } } : {});
+        if (res.status === 401) {
+          token = prompt('This papro server needs its token:') || '';
+          localStorage.paproToken = token;
+          if (token) continue;
+          return setState('needs a token: reload to enter it', false);
+        }
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        setState('live', true);
+        const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+        let buf = '';
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += value;
+          let nl;
+          while ((nl = buf.indexOf('\n')) >= 0) {
+            const line = buf.slice(0, nl);
+            buf = buf.slice(nl + 1);
+            if (line.startsWith('data:')) {
+              const e = JSON.parse(line.slice(5));
+              last = e.id;
+              show(e);
+            }
+          }
+        }
+      } catch (_) { /* fall through to retry */ }
+      setState('reconnecting…', false);
+      await new Promise(r => setTimeout(r, 2000));
+    }
+  }
+  stream();
 </script>
 </body>
 </html>

@@ -98,6 +98,8 @@ struct Db {
 struct AppState {
     db: Arc<Mutex<Db>>,
     feed: broadcast::Sender<Value>,
+    /// Shared secret every request must carry, or None for no authentication.
+    token: Option<Arc<str>>,
 }
 
 impl AppState {
@@ -144,23 +146,32 @@ fn lan_ip() -> Option<std::net::IpAddr> {
         .filter(|ip| !ip.is_unspecified())
 }
 
-/// The live-log link and the install/join commands.
-fn print_join(url: &str) {
+/// The live-log link and the install/join commands. A token is shown as a placeholder, never
+/// printed: whoever set it knows it, and logs stay clean.
+fn print_join(url: &str, with_token: bool) {
+    let token = if with_token { " --token <token>" } else { "" };
     println!("live log: {url}/");
     println!();
     println!("each of you, inside the repo you'll pair on:");
     println!("  papro install");
-    println!("  papro join --url {url} --name <your-name>");
+    println!("  papro join --url {url}{token} --name <your-name>");
 }
 
-/// No authentication: whoever can reach the server can use it, so it binds to localhost unless
-/// told otherwise, and says so when it's reachable from a network without a proxy in front.
-pub fn serve(addr: &str, db_path: &str, public_url: Option<&str>) -> Result<(), Box<dyn Error>> {
+/// `token` None means no authentication: whoever can reach the server can use it. So it binds to
+/// localhost unless told otherwise, and warns when it's open to a network with nothing in front.
+pub fn serve(
+    addr: &str,
+    db_path: &str,
+    public_url: Option<&str>,
+    token: Option<&str>,
+) -> Result<(), Box<dyn Error>> {
     let conn = open(db_path)?;
     let sent = conn.query_row("SELECT coalesce(max(id), 0) FROM events", [], |r| r.get(0))?;
+    let token = token.map(str::trim).filter(|t| !t.is_empty());
     let state = AppState {
         db: Arc::new(Mutex::new(Db { conn, sent })),
         feed: broadcast::channel(1024).0,
+        token: token.map(Arc::from),
     };
     tokio::runtime::Runtime::new()?.block_on(async {
         let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -175,11 +186,12 @@ pub fn serve(addr: &str, db_path: &str, public_url: Option<&str>) -> Result<(), 
                 format!("http://{host}:{}", bound.port())
             }
         };
-        println!("papro serving on {bound} (data: {db_path}), reached at {url}");
-        if public_url.is_none() && !bound.ip().is_loopback() {
-            println!("warning: no authentication; anyone who can reach {bound} can read and write");
+        let auth = if token.is_some() { "token required" } else { "no authentication" };
+        println!("papro serving on {bound} (data: {db_path}, {auth}), reached at {url}");
+        if token.is_none() && public_url.is_none() && !bound.ip().is_loopback() {
+            println!("warning: no token, so anyone who can reach {bound} can read and write (see --token)");
         }
-        print_join(&url);
+        print_join(&url, token.is_some());
         axum::serve(listener, router(state)).await
     })?;
     Ok(())
@@ -208,13 +220,26 @@ fn router(state: AppState) -> Router {
 
 // ---------- auth, identity, project ----------
 
-/// Who's asking: the seat behind `X-Papro-Session`, if any. There's no authentication: the
-/// network (a private network, or localhost) is the boundary.
+/// The token check (when the server has one), then who's asking: the seat behind
+/// `X-Papro-Session`, if any. Without a token the network itself is the boundary.
 async fn identify(
     State(s): State<AppState>,
     mut req: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
+    if let Some(want) = &s.token {
+        let given = req
+            .headers()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "));
+        if !given.is_some_and(|g| same(g, want)) {
+            return Err(fail(
+                StatusCode::UNAUTHORIZED,
+                "this server needs a token: `papro join --url <url> --token <token> --name <name>`",
+            ));
+        }
+    }
     let key = req
         .headers()
         .get("x-papro-session")
@@ -226,6 +251,15 @@ async fn identify(
         req.extensions_mut().insert(User(name));
     }
     Ok(next.run(req).await)
+}
+
+/// Constant-time compare, so the token can't be guessed byte by byte.
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .fold(0, |acc, (x, y)| acc | (x ^ y))
+            == 0
 }
 
 /// Seat and project names: letters, digits, `.`, `-` or `_`.
@@ -254,7 +288,7 @@ impl<S: Send + Sync> FromRequestParts<S> for User {
         parts.extensions.get::<User>().cloned().ok_or_else(|| {
             fail(
                 StatusCode::UNAUTHORIZED,
-                "this session hasn't joined (or its seat was reclaimed): run `papro join --url <url> --name <name>`",
+                "this session hasn't joined (or its seat was reclaimed): run `papro join --url <url> --name <name>` (plus --token if the server has one)",
             )
         })
     }

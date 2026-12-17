@@ -28,10 +28,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Run the server, and print the install/join commands for both of you. No authentication:
-    /// it listens on localhost unless --addr says otherwise; put it behind a trusted network
+    /// Run the server, and print the install/join commands for both of you. It listens on
+    /// localhost unless --addr says otherwise; set --token to require a shared secret
     Serve {
-        /// e.g. 0.0.0.0:7878 to take connections from other machines (anyone who can reach it can use it)
+        /// e.g. 0.0.0.0:7878 to take connections from other machines
         #[arg(long, default_value = "127.0.0.1:7878")]
         addr: String,
         #[arg(long, default_value = "papro.db")]
@@ -40,9 +40,12 @@ enum Cmd {
         /// (e.g. https://papro.example.com) [default: from --addr]
         #[arg(long, env = "PAPRO_PUBLIC_URL")]
         public_url: Option<String>,
+        /// Require this shared secret on every request [default: no authentication]
+        #[arg(long, env = "PAPRO_TOKEN", hide_env_values = true)]
+        token: Option<String>,
     },
-    /// Take one of the two seats (run `papro install` in the repo first). Saves the server URL
-    /// and seat key, so no other command needs them
+    /// Take one of the two seats (run `papro install` in the repo first). Saves the server URL,
+    /// token (if any) and seat key, so no other command needs them
     Join {
         /// Your name, e.g. ryan
         #[arg(long)]
@@ -50,6 +53,9 @@ enum Cmd {
         /// Server address, as `papro serve` prints it, e.g. https://papro.example.com
         #[arg(long)]
         url: String,
+        /// The server's shared secret, if it was started with --token
+        #[arg(long)]
+        token: Option<String>,
     },
     /// Give up your seat: reopens your claimed tasks, freeing their paths
     Leave,
@@ -126,13 +132,14 @@ fn main() {
 }
 
 const NOT_JOINED: &str = "not joined: in the repo, run `papro install`, then \
-    `papro join --url <url> --name <name>` (papro serve prints both)";
+    `papro join --url <url> --name <name>` (papro serve prints both; add --token if it has one)";
 
 fn run(cli: Cli) -> Res<()> {
     let session = load_session();
     let project = cli.project.or_else(detect_project);
     let c = Client {
         url: str_of(&session["url"]).to_string(),
+        token: str_of(&session["token"]).to_string(),
         key: str_of(&session["key"]).to_string(),
         project,
     };
@@ -148,8 +155,11 @@ fn run(cli: Cli) -> Res<()> {
             addr,
             db,
             public_url,
-        } => return server::serve(&addr, &db, public_url.as_deref()),
-        Cmd::Join { name, url } => return join(&name, &url, &session, c.project),
+            token,
+        } => return server::serve(&addr, &db, public_url.as_deref(), token.as_deref()),
+        Cmd::Join { name, url, token } => {
+            return join(&name, &url, token.as_deref(), &session, c.project);
+        }
         _ => {}
     }
     if c.key.is_empty() {
@@ -280,7 +290,7 @@ fn run(cli: Cli) -> Res<()> {
     Ok(())
 }
 
-/// Where this laptop keeps its seat: name, key and server URL. One per machine;
+/// Where this laptop keeps its seat: name, key, server URL and token (if any). One per machine;
 /// PAPRO_SESSION_FILE points elsewhere (for running both seats on one machine while testing).
 fn session_path() -> PathBuf {
     std::env::var_os("PAPRO_SESSION_FILE")
@@ -290,7 +300,7 @@ fn session_path() -> PathBuf {
         })
 }
 
-/// `{"name", "key", "url"}` from `papro join`, or Null if this laptop hasn't joined.
+/// `{"name", "key", "url", "token"?}` from `papro join`, or Null if this laptop hasn't joined.
 fn load_session() -> Value {
     fs::read_to_string(session_path())
         .ok()
@@ -458,18 +468,25 @@ fn has_tick_hook(settings: &Value) -> bool {
 }
 
 /// `papro join`: needs the tick hook in this repo first, so Claude hears from the pair
-/// from its first turn. Saves the URL and seat key (owner-only file: the key is your seat).
+/// from its first turn. Saves the URL, token and seat key (owner-only file).
 ///
 /// Once joined, this laptop stays joined until `papro leave` or a join to a different papro
 /// (a different URL), which simply replaces the saved setup. Joining the same papro again under
 /// the same name refreshes the seat (so it still works after the server's database was reset);
 /// under another name it's refused: one name per laptop.
-fn join(name: &str, url: &str, session: &Value, project: Option<String>) -> Res<()> {
+fn join(
+    name: &str,
+    url: &str,
+    token: Option<&str>,
+    session: &Value,
+    project: Option<String>,
+) -> Res<()> {
     let name = name.trim();
+    let token = token.map(str::trim).unwrap_or_default();
     let url = url.trim().trim_end_matches('/');
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err(
-            "--url should look like https://papro.example.com (papro serve prints it)"
+            "--url should look like https://papro.example.com or http://192.168.1.20:7878 (papro serve prints it)"
                 .into(),
         );
     }
@@ -491,11 +508,15 @@ fn join(name: &str, url: &str, session: &Value, project: Option<String>) -> Res<
     }
     let c = Client {
         url: url.into(),
+        token: token.into(),
         key: String::new(),
         project,
     };
     let seat = c.post("/join", json!({ "name": name }))?;
-    let saved = json!({ "name": seat["name"], "key": seat["key"], "url": url });
+    let mut saved = json!({ "name": seat["name"], "key": seat["key"], "url": url });
+    if !token.is_empty() {
+        saved["token"] = token.into();
+    }
     let path = session_path();
     fs::create_dir_all(path.parent().ok_or("bad session path")?)?;
     {
@@ -574,7 +595,9 @@ fn install(add: bool, joined: bool) -> Res<()> {
         "new Claude sessions here pick it up; in one that's already running, open /hooks once"
     );
     if !joined {
-        println!("next: papro join --url <url> --name <name>   (papro serve prints it)");
+        println!(
+            "next: papro join --url <url> --name <name>   (papro serve prints it; add --token if it has one)"
+        );
     }
     Ok(())
 }
@@ -651,6 +674,8 @@ fn tick(c: &Client, session: &Value, do_fetch: bool) {
 
 struct Client {
     url: String,
+    /// The server's shared secret; empty when it has none.
+    token: String,
     key: String,
     project: Option<String>,
 }
@@ -658,6 +683,9 @@ struct Client {
 impl Client {
     fn request(&self, method: &str, path: &str) -> ureq::Request {
         let mut req = ureq::request(method, &format!("{}{path}", self.url));
+        if !self.token.is_empty() {
+            req = req.set("Authorization", &format!("Bearer {}", self.token));
+        }
         if !self.key.is_empty() {
             req = req.set("X-Papro-Session", &self.key);
         }
