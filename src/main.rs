@@ -35,6 +35,21 @@ enum Cmd {
         addr: String,
         #[arg(long, default_value = "papro.db")]
         db: String,
+        /// Address people reach this server at, when it's behind a proxy or in a container
+        /// (e.g. https://papro.example.com) [default: this laptop's LAN address]
+        #[arg(long, env = "PAPRO_PUBLIC_URL")]
+        public_url: Option<String>,
+        /// Don't print the token at startup (e.g. where logs are shared); `papro token` prints it
+        #[arg(long, env = "PAPRO_HIDE_TOKEN")]
+        hide_token: bool,
+    },
+    /// Print the join command (with the token) for a server's database
+    Token {
+        #[arg(long, default_value = "papro.db")]
+        db: String,
+        /// Address people reach the server at
+        #[arg(long, env = "PAPRO_PUBLIC_URL")]
+        public_url: Option<String>,
     },
     /// Take one of the two seats (run `papro install` in the repo first). Saves the server
     /// URL, token and seat key, so no other command needs them
@@ -143,7 +158,15 @@ fn run(cli: Cli) -> Res<()> {
         }
         Cmd::Install => return install(true, !session.is_null()),
         Cmd::Uninstall => return install(false, true),
-        Cmd::Serve { addr, db } => return server::serve(&addr, &db),
+        Cmd::Serve {
+            addr,
+            db,
+            public_url,
+            hide_token,
+        } => {
+            return server::serve(&addr, &db, public_url.as_deref(), hide_token);
+        }
+        Cmd::Token { db, public_url } => return server::print_token(&db, public_url.as_deref()),
         Cmd::Join { name, url, token } => return join(&name, &url, &token, &session, c.project),
         _ => {}
     }
@@ -151,7 +174,12 @@ fn run(cli: Cli) -> Res<()> {
         return Err(NOT_JOINED.into());
     }
     match cli.cmd {
-        Cmd::Tick { .. } | Cmd::Install | Cmd::Uninstall | Cmd::Serve { .. } | Cmd::Join { .. } => {
+        Cmd::Tick { .. }
+        | Cmd::Install
+        | Cmd::Uninstall
+        | Cmd::Serve { .. }
+        | Cmd::Token { .. }
+        | Cmd::Join { .. } => {
             unreachable!("handled above")
         }
         Cmd::Leave => {

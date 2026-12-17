@@ -17,7 +17,7 @@ It's one binary. One laptop runs `papro serve`, and both laptops use the other `
    ```
    $ papro serve
    papro serving on 0.0.0.0:7878 (data: papro.db)
-   live log: http://192.168.1.20:7878/?token=81c4623a…
+   live log: http://192.168.1.20:7878/#token=81c4623a…
 
    each of you, inside the repo you'll pair on:
      papro install
@@ -32,6 +32,17 @@ It's one binary. One laptop runs `papro serve`, and both laptops use the other `
    ```
 
    `join` saves the URL, token and seat key to `~/.papro/session.json`, a file only you can read. After that, no command needs environment variables or flags. For another repo later, `papro install` there is enough, because you've already joined.
+
+**Running it as a service** behind a proxy or in a container:
+
+```sh
+papro serve --db /data/papro.db --public-url https://papro.example.com --hide-token
+papro token --db /data/papro.db --public-url https://papro.example.com   # prints the join command
+```
+
+- **`--public-url`** sets the address `serve` prints, because inside a container it can't see that address itself. You can also set it with `PAPRO_PUBLIC_URL`.
+- **`--hide-token`** stops the token appearing in logs that other people can see. You can also set it with `PAPRO_HIDE_TOKEN=true`.
+- **The CLI accepts `https://` URLs.**
 
 There are exactly **two seats**. Each one has one name, and gets one inbox in each project.
 
@@ -58,7 +69,7 @@ Each project has its own tasks, paths, inbox, statuses and log. The pieces that 
 
 ### Live log
 
-To see the **live log**, open the `live log:` link that `papro serve` prints. It shows every project, with each row tagged by project. Add `&project=<name>` to see just one.
+To see the **live log**, open the `live log:` link that `papro serve` (or `papro token`) prints. The token goes after `#`, a part of the URL browsers never send, and the page passes it only as a header, so it stays out of proxy and access logs. It shows every project, with each row tagged by project. Add `&project=<name>` after the token to see just one.
 
 ## Commands
 

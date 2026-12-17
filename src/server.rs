@@ -161,7 +161,37 @@ fn lan_ip() -> Option<std::net::IpAddr> {
         .filter(|ip| !ip.is_unspecified())
 }
 
-pub fn serve(addr: &str, db_path: &str) -> Result<(), Box<dyn Error>> {
+/// The live-log link and the install/join commands, with the token. The token goes after `#`
+/// in the link: browsers never send that part, so it stays out of proxy and access logs.
+fn print_join(url: &str, token: &str) {
+    println!("live log: {url}/#token={token}");
+    println!();
+    println!("each of you, inside the repo you'll pair on:");
+    println!("  papro install");
+    println!("  papro join --url {url} --token {token} --name <your-name>");
+}
+
+/// `papro token`: the join command for an existing database (for servers run with --hide-token).
+pub fn print_token(db_path: &str, public_url: Option<&str>) -> Result<(), Box<dyn Error>> {
+    if !std::path::Path::new(db_path).exists() {
+        return Err(
+            format!("no database at {db_path}; start `papro serve` first (or pass --db)").into(),
+        );
+    }
+    let token = server_token(&open(db_path)?)?;
+    let url = public_url.ok_or(
+        "pass --public-url (or set PAPRO_PUBLIC_URL): the address people reach the server at",
+    )?;
+    print_join(url.trim_end_matches('/'), &token);
+    Ok(())
+}
+
+pub fn serve(
+    addr: &str,
+    db_path: &str,
+    public_url: Option<&str>,
+    hide_token: bool,
+) -> Result<(), Box<dyn Error>> {
     let conn = open(db_path)?;
     let token = server_token(&conn)?;
     let sent = conn.query_row("SELECT coalesce(max(id), 0) FROM events", [], |r| r.get(0))?;
@@ -173,17 +203,22 @@ pub fn serve(addr: &str, db_path: &str) -> Result<(), Box<dyn Error>> {
     tokio::runtime::Runtime::new()?.block_on(async {
         let listener = tokio::net::TcpListener::bind(addr).await?;
         let bound = listener.local_addr()?;
-        let host = match bound.ip() {
-            ip if ip.is_unspecified() => lan_ip().unwrap_or(ip),
-            ip => ip,
+        let url = match public_url {
+            Some(u) => u.trim_end_matches('/').to_string(),
+            None => {
+                let host = match bound.ip() {
+                    ip if ip.is_unspecified() => lan_ip().unwrap_or(ip),
+                    ip => ip,
+                };
+                format!("http://{host}:{}", bound.port())
+            }
         };
-        let url = format!("http://{host}:{}", bound.port());
-        println!("papro serving on {bound} (data: {db_path})");
-        println!("live log: {url}/?token={token}");
-        println!();
-        println!("each of you, inside the repo you'll pair on:");
-        println!("  papro install");
-        println!("  papro join --url {url} --token {token} --name <your-name>");
+        println!("papro serving on {bound} (data: {db_path}), reached at {url}");
+        if hide_token {
+            println!("token not printed (--hide-token); `papro token --db {db_path}` prints the join command");
+        } else {
+            print_join(&url, &token);
+        }
         axum::serve(listener, router(state)).await
     })?;
     Ok(())

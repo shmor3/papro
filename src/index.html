@@ -26,28 +26,22 @@
 <header><b>papro</b><span id="scope"></span><span id="state" role="status">connecting…</span></header>
 <main id="log" aria-live="polite"></main>
 <script>
-  const params = new URLSearchParams(location.search);
-  const token = params.get('token') || localStorage.paproToken || prompt('PAPRO_TOKEN');
-  const project = params.get('project'); // e.g. ?project=papro; without it, every project
-  document.getElementById('scope').textContent = project ? `project: ${project}` : 'all projects';
+  // The token comes after # (#token=...&project=...): browsers never send that part to the
+  // server, and it's sent only as an Authorization header, so it stays out of every log.
+  const params = new URLSearchParams(location.hash.slice(1));
+  const token = params.get('token') || localStorage.paproToken || prompt('papro token');
+  const project = params.get('project'); // without it, every project
   localStorage.paproToken = token;
+  history.replaceState(null, '', location.pathname + (project ? '#project=' + encodeURIComponent(project) : ''));
+  document.getElementById('scope').textContent = project ? `project: ${project}` : 'all projects';
+
   const log = document.getElementById('log');
   const state = document.getElementById('state');
   const hues = {};
   const hue = name => hues[name] ??= (Object.keys(hues).length * 137) % 360;
+  const setState = (text, live) => { state.textContent = text; state.className = live ? 'live' : ''; };
 
-  const query = new URLSearchParams({ token });
-  if (project) query.set('project', project);
-  const es = new EventSource('/events/stream?' + query);
-  es.onopen = () => { state.textContent = 'live'; state.className = 'live'; };
-  es.onerror = () => {
-    const closed = es.readyState === EventSource.CLOSED;
-    state.textContent = closed ? 'disconnected (wrong token?) — reload' : 'reconnecting…';
-    state.className = '';
-    if (closed) localStorage.removeItem('paproToken');
-  };
-  es.onmessage = msg => {
-    const e = JSON.parse(msg.data);
+  function show(e) {
     const atBottom = innerHeight + scrollY >= document.body.scrollHeight - 40;
     const row = document.createElement('div');
     row.className = 'row ' + e.kind;
@@ -61,7 +55,46 @@
     }
     log.append(row);
     if (atBottom) scrollTo(0, document.body.scrollHeight);
-  };
+  }
+
+  // Server-sent events over fetch (EventSource can't send headers); reconnects and resumes.
+  async function stream() {
+    let last = null;
+    for (;;) {
+      try {
+        const q = new URLSearchParams();
+        if (project) q.set('project', project);
+        if (last !== null) q.set('since', last);
+        const res = await fetch('events/stream?' + q, { headers: { Authorization: 'Bearer ' + token } });
+        if (res.status === 401) {
+          localStorage.removeItem('paproToken');
+          return setState('wrong token: reload and enter it again', false);
+        }
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        setState('live', true);
+        const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+        let buf = '';
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += value;
+          let nl;
+          while ((nl = buf.indexOf('\n')) >= 0) {
+            const line = buf.slice(0, nl);
+            buf = buf.slice(nl + 1);
+            if (line.startsWith('data:')) {
+              const e = JSON.parse(line.slice(5));
+              last = e.id;
+              show(e);
+            }
+          }
+        }
+      } catch (_) { /* fall through to retry */ }
+      setState('reconnecting…', false);
+      await new Promise(r => setTimeout(r, 2000));
+    }
+  }
+  stream();
 </script>
 </body>
 </html>
