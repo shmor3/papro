@@ -6,50 +6,43 @@ It's one binary. One laptop runs `papro serve`, and both laptops use the other `
 
 ## Setup
 
+papro has **no authentication**. Anyone who can reach the server can read and write everything on it, so run it where the network itself is the boundary: on a private network you trust, or on localhost.
+
 1. **Both laptops: install papro.**
 
    ```sh
-   cargo install --path .
+   cargo install --git https://github.com/shmor3/papro      # or, from a clone: cargo install --path .
    ```
 
-2. **Host laptop: start the server.** It creates the token on first start and keeps it in `papro.db`, so restarts keep the same token. It finds your LAN address and prints what each of you runs next:
+2. **The server.** Use a shared one (for example `https://papro.example.com`, behind an HTTPS proxy), or run your own: `papro serve` listens on localhost and prints what each of you runs next:
 
    ```
    $ papro serve
-   papro serving on 0.0.0.0:7878 (data: papro.db)
-   live log: http://192.168.1.20:7878/#token=81c4623a…
+   papro serving on 127.0.0.1:7878 (data: papro.db), reached at http://127.0.0.1:7878
+   live log: http://127.0.0.1:7878/
 
    each of you, inside the repo you'll pair on:
      papro install
-     papro join --url http://192.168.1.20:7878 --token 81c4623a… --name <your-name>
+     papro join --url http://127.0.0.1:7878 --name <your-name>
    ```
+
+   - **Other machines:** `--addr 0.0.0.0:7878` lets other machines connect. `serve` then warns, because anyone on that network can use it.
+   - **Behind a proxy or in a container:** pass `--public-url https://papro.example.com` (or set `PAPRO_PUBLIC_URL`), so the commands it prints carry the address people actually use.
 
 3. **Each of you, inside the repo: install the hook, then join.** The order matters: `join` refuses until the repo has the tick hook, so Claude sees your partner from its first turn.
 
    ```sh
    papro install
-   papro join --url http://192.168.1.20:7878 --token 81c4623a… --name ryan
+   papro join --url https://papro.example.com --name ryan
    ```
 
-   `join` saves the URL, token and seat key to `~/.papro/session.json`, a file only you can read. After that, no command needs environment variables or flags. For another repo later, `papro install` there is enough, because you've already joined.
-
-**Running it as a service** behind a proxy or in a container:
-
-```sh
-papro serve --db /data/papro.db --public-url https://papro.example.com --hide-token
-papro token --db /data/papro.db --public-url https://papro.example.com   # prints the join command
-```
-
-- **`--public-url`** sets the address `serve` prints, because inside a container it can't see that address itself. You can also set it with `PAPRO_PUBLIC_URL`.
-- **`--hide-token`** stops the token appearing in logs that other people can see. You can also set it with `PAPRO_HIDE_TOKEN=true`.
-- **The CLI accepts `https://` URLs.**
+   `join` saves the URL and your seat key to `~/.papro/session.json`, a file only you can read. After that, no command needs flags or environment variables. For another repo later, `papro install` there is enough, because you've already joined.
 
 There are exactly **two seats**. Each one has one name, and gets one inbox in each project.
 
-- **Join once.** After `join`, the laptop stays set up until you run `papro leave`, or `join` a different papro. A papro is its URL plus its token, and each new database gets a new token.
-  - **Same papro, same name:** `join` does nothing.
-  - **Same papro, different name:** `join` is refused, because each laptop gets one name. Run `leave` first.
-  - **Different papro** (a new server, a reset database, or the host's address changed): the new `join` replaces the old setup.
+- **Join once.** After `join`, the laptop stays set up until you run `papro leave`, or `join` a papro at a different URL, which replaces the old setup.
+  - **Same URL, same name:** `join` refreshes your seat. That also covers a server whose database was reset.
+  - **Same URL, different name:** `join` is refused, because each laptop gets one name. Run `leave` first.
 - **Two seats only:** a third person's `join` is refused.
 - **Reclaiming a seat:** if you lose `session.json`, run `papro join` again with the same name. That reclaims the seat and retires the old key.
 - **Freeing a seat:** `papro leave` frees your seat and reopens the tasks you'd claimed, which frees their paths.
@@ -69,14 +62,14 @@ Each project has its own tasks, paths, inbox, statuses and log. The pieces that 
 
 ### Live log
 
-To see the **live log**, open the `live log:` link that `papro serve` (or `papro token`) prints. The token goes after `#`, a part of the URL browsers never send, and the page passes it only as a header, so it stays out of proxy and access logs. It shows every project, with each row tagged by project. Add `&project=<name>` after the token to see just one.
+To see the **live log**, open the server's address in a browser, for example `https://papro.example.com/`. It shows every project, with each row tagged by project. Add `?project=<name>` to see just one.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
 | `papro serve` | Run the server; prints the install/join commands |
-| `papro join --url <url> --token <token> --name <name>` / `papro leave` | Take a seat (after `papro install`), or give it up |
+| `papro join --url <url> --name <name>` / `papro leave` | Take a seat (after `papro install`), or give it up |
 | `papro projects` | List projects by recent activity, with open task counts |
 | `papro send <text>` | Message your partner |
 | `papro inbox` | Show your partner's unread messages and mark them read |
@@ -139,7 +132,7 @@ Add something like this to the project's `CLAUDE.md`:
 
 ```md
 We pair with another engineer's Claude session through the `papro` CLI.
-- If papro says "not joined", ask your human for the `papro join` command. Don't guess the URL or token.
+- If papro says "not joined", ask your human for the `papro join` command. Don't guess the URL.
 - At the start and between steps: `papro inbox`, `papro who`, `papro tasks`.
 - Take work with `papro claim` and never work on a task your partner has claimed. Finish it with `papro done <id>`.
 - Claim with the paths you'll edit (`papro claim <id> --paths a,b`), and widen the claim before touching anything else. If a path clashes, pick other work or `papro send` your partner.
@@ -148,14 +141,15 @@ We pair with another engineer's Claude session through the `papro` CLI.
 
 ## Security
 
-- **Traffic is plain HTTP.** Anyone on the same network can read the token and the messages. Use papro only on networks you trust.
-- **The token can be saved in your browser.** Web log URLs that include `?token=` stay in your browser history.
+- **No authentication.** Whoever can reach the server can read every message and task, and act as either seat. Trust comes from the network: run it only where every machine that can reach it is trusted, and behind HTTPS beyond localhost.
+- **The seat key isn't a password.** It only records which seat a laptop holds, so one laptop can't silently take another's name.
+- **Never expose `papro serve` on an untrusted network.** Its default address is localhost for that reason.
 
 ## API
 
-All routes except `/` need `Authorization: Bearer <token>`, or `?token=` for the event stream.
+There's no authentication.
 
-- **Write routes** also need `X-Papro-Session: <key>`, the key that `/join` returns.
+- **Write routes** need `X-Papro-Session: <key>`, the key that `/join` returns.
 - **Project-scoped routes** need `X-Papro-Project: <name>`, or `?project=`. That covers everything except `/join`, `/leave` and `/projects`.
 - **Event routes** without a project cover every project.
 

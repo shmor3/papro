@@ -43,7 +43,6 @@ CREATE TABLE task_deps (task INTEGER NOT NULL, blocked_by INTEGER NOT NULL, PRIM
 CREATE TABLE seats     (name TEXT PRIMARY KEY, key TEXT NOT NULL UNIQUE, seen_at INTEGER NOT NULL);
 CREATE TABLE statuses  (name TEXT NOT NULL, project TEXT NOT NULL, text TEXT NOT NULL,
                         PRIMARY KEY (name, project));
-CREATE TABLE settings  (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 ";
 
 /// Tasks, plus the ids of unfinished tasks blocking each one (column 5) and their paths (column 6).
@@ -99,7 +98,6 @@ struct Db {
 struct AppState {
     db: Arc<Mutex<Db>>,
     feed: broadcast::Sender<Value>,
-    token: Arc<str>,
 }
 
 impl AppState {
@@ -135,21 +133,6 @@ fn open(path: &str) -> Result<Connection, Box<dyn Error>> {
     Ok(conn)
 }
 
-/// The shared token: made on first start and kept in the database, so restarting the
-/// server doesn't lock anyone out.
-fn server_token(c: &Connection) -> Result<String, Box<dyn Error>> {
-    let sql = "SELECT value FROM settings WHERE key = 'token'";
-    if let Some(t) = c.query_row(sql, [], |r| r.get(0)).optional()? {
-        return Ok(t);
-    }
-    let t = new_key().map_err(|e| e.1)?;
-    c.execute(
-        "INSERT INTO settings (key, value) VALUES ('token', ?1)",
-        [&t],
-    )?;
-    Ok(t)
-}
-
 /// This laptop's LAN address: the source address the OS would use to reach another private
 /// address. `connect` on a UDP socket only picks a route; nothing is sent.
 fn lan_ip() -> Option<std::net::IpAddr> {
@@ -161,44 +144,23 @@ fn lan_ip() -> Option<std::net::IpAddr> {
         .filter(|ip| !ip.is_unspecified())
 }
 
-/// The live-log link and the install/join commands, with the token. The token goes after `#`
-/// in the link: browsers never send that part, so it stays out of proxy and access logs.
-fn print_join(url: &str, token: &str) {
-    println!("live log: {url}/#token={token}");
+/// The live-log link and the install/join commands.
+fn print_join(url: &str) {
+    println!("live log: {url}/");
     println!();
     println!("each of you, inside the repo you'll pair on:");
     println!("  papro install");
-    println!("  papro join --url {url} --token {token} --name <your-name>");
+    println!("  papro join --url {url} --name <your-name>");
 }
 
-/// `papro token`: the join command for an existing database (for servers run with --hide-token).
-pub fn print_token(db_path: &str, public_url: Option<&str>) -> Result<(), Box<dyn Error>> {
-    if !std::path::Path::new(db_path).exists() {
-        return Err(
-            format!("no database at {db_path}; start `papro serve` first (or pass --db)").into(),
-        );
-    }
-    let token = server_token(&open(db_path)?)?;
-    let url = public_url.ok_or(
-        "pass --public-url (or set PAPRO_PUBLIC_URL): the address people reach the server at",
-    )?;
-    print_join(url.trim_end_matches('/'), &token);
-    Ok(())
-}
-
-pub fn serve(
-    addr: &str,
-    db_path: &str,
-    public_url: Option<&str>,
-    hide_token: bool,
-) -> Result<(), Box<dyn Error>> {
+/// No authentication: whoever can reach the server can use it, so it binds to localhost unless
+/// told otherwise, and says so when it's reachable from a network without a proxy in front.
+pub fn serve(addr: &str, db_path: &str, public_url: Option<&str>) -> Result<(), Box<dyn Error>> {
     let conn = open(db_path)?;
-    let token = server_token(&conn)?;
     let sent = conn.query_row("SELECT coalesce(max(id), 0) FROM events", [], |r| r.get(0))?;
     let state = AppState {
         db: Arc::new(Mutex::new(Db { conn, sent })),
         feed: broadcast::channel(1024).0,
-        token: token.as_str().into(),
     };
     tokio::runtime::Runtime::new()?.block_on(async {
         let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -214,11 +176,10 @@ pub fn serve(
             }
         };
         println!("papro serving on {bound} (data: {db_path}), reached at {url}");
-        if hide_token {
-            println!("token not printed (--hide-token); `papro token --db {db_path}` prints the join command");
-        } else {
-            print_join(&url, &token);
+        if public_url.is_none() && !bound.ip().is_loopback() {
+            println!("warning: no authentication; anyone who can reach {bound} can read and write");
         }
+        print_join(&url);
         axum::serve(listener, router(state)).await
     })?;
     Ok(())
@@ -239,39 +200,21 @@ fn router(state: AppState) -> Router {
         .route("/tasks/{id}/done", post(h_done))
         .route("/status", post(h_status))
         .route("/who", get(h_who))
-        .route_layer(middleware::from_fn_with_state(state.clone(), auth))
-        // The page holds no data; it asks for the token and passes it to the stream.
+        .route_layer(middleware::from_fn_with_state(state.clone(), identify))
+        // The page holds no data; it streams the log from /events/stream.
         .route("/", get(|| async { Html(include_str!("index.html")) }))
         .with_state(state)
 }
 
 // ---------- auth, identity, project ----------
 
-#[derive(Deserialize)]
-struct TokenQuery {
-    token: Option<String>,
-}
-
-/// Bearer token, or `?token=` for the browser's EventSource (which can't set headers).
-async fn auth(
+/// Who's asking: the seat behind `X-Papro-Session`, if any. There's no authentication: the
+/// network (a private network, or localhost) is the boundary.
+async fn identify(
     State(s): State<AppState>,
     mut req: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
-    let given = req
-        .headers()
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(str::to_string)
-        .or_else(|| {
-            Query::<TokenQuery>::try_from_uri(req.uri())
-                .ok()
-                .and_then(|q| q.0.token)
-        });
-    if !given.is_some_and(|g| same(&g, &s.token)) {
-        return Err(fail(StatusCode::UNAUTHORIZED, "bad or missing token"));
-    }
     let key = req
         .headers()
         .get("x-papro-session")
@@ -283,15 +226,6 @@ async fn auth(
         req.extensions_mut().insert(User(name));
     }
     Ok(next.run(req).await)
-}
-
-/// Constant-time compare so the token can't be guessed byte by byte.
-fn same(a: &str, b: &str) -> bool {
-    a.len() == b.len()
-        && a.bytes()
-            .zip(b.bytes())
-            .fold(0, |acc, (x, y)| acc | (x ^ y))
-            == 0
 }
 
 /// Seat and project names: letters, digits, `.`, `-` or `_`.
@@ -310,7 +244,7 @@ fn valid<'a>(what: &str, n: &'a str) -> Result<&'a str, ApiError> {
     }
 }
 
-/// The seat name behind this request's session key (set by `auth`).
+/// The seat name behind this request's session key (set by `identify`).
 #[derive(Clone)]
 struct User(String);
 
@@ -320,7 +254,7 @@ impl<S: Send + Sync> FromRequestParts<S> for User {
         parts.extensions.get::<User>().cloned().ok_or_else(|| {
             fail(
                 StatusCode::UNAUTHORIZED,
-                "this session hasn't joined (or its seat was reclaimed): run `papro join --url <url> --token <token> --name <name>`",
+                "this session hasn't joined (or its seat was reclaimed): run `papro join --url <url> --name <name>`",
             )
         })
     }
@@ -1111,14 +1045,6 @@ mod tests {
         assert!(overlaps("src/db/schema.rs", "src/db"));
         assert!(!overlaps("src/db", "src/dbx"));
         assert!(!overlaps("src/db/a.rs", "src/db/b.rs"));
-    }
-
-    #[test]
-    fn token_is_made_once_and_kept() {
-        let c = open(":memory:").unwrap();
-        let t = server_token(&c).unwrap();
-        assert_eq!(t.len(), 32);
-        assert_eq!(server_token(&c).unwrap(), t, "restarts keep the same token");
     }
 
     #[test]
