@@ -118,9 +118,12 @@ enum Cmd {
         #[arg(long)]
         no_fetch: bool,
     },
-    /// Turn on the per-turn tick hook in this repo, for you only (.claude/settings.local.json)
+    /// How to pair through papro, for Claude: printed by the SessionStart hook
+    Guide,
+    /// Set up Claude in this repo, for you only (.claude/settings.local.json): the guide at
+    /// session start and the tick on every prompt
     Install,
-    /// Remove papro's tick hook from this repo's .claude/settings.local.json
+    /// Remove papro's hooks from this repo's .claude/settings.local.json
     Uninstall,
 }
 
@@ -149,6 +152,10 @@ fn run(cli: Cli) -> Res<()> {
             tick(&c, &session, !no_fetch);
             return Ok(());
         }
+        Cmd::Guide => {
+            guide(&c, &session);
+            return Ok(());
+        }
         Cmd::Install => return install(true, !session.is_null()),
         Cmd::Uninstall => return install(false, true),
         Cmd::Serve {
@@ -166,7 +173,12 @@ fn run(cli: Cli) -> Res<()> {
         return Err(NOT_JOINED.into());
     }
     match cli.cmd {
-        Cmd::Tick { .. } | Cmd::Install | Cmd::Uninstall | Cmd::Serve { .. } | Cmd::Join { .. } => {
+        Cmd::Tick { .. }
+        | Cmd::Guide
+        | Cmd::Install
+        | Cmd::Uninstall
+        | Cmd::Serve { .. }
+        | Cmd::Join { .. } => {
             unreachable!("handled above")
         }
         Cmd::Leave => {
@@ -399,15 +411,23 @@ fn git_status(do_fetch: bool) -> Option<String> {
     Some(line)
 }
 
-fn is_tick_hook(h: &Value) -> bool {
+/// The hooks `papro install` puts in a repo: (Claude Code event, papro subcommand it runs).
+const HOOKS: [(&str, &str); 2] = [("SessionStart", "guide"), ("UserPromptSubmit", "tick")];
+
+fn is_papro_hook(h: &Value, sub: &str) -> bool {
     let cmd = str_of(&h["command"]);
-    cmd.contains("papro") && cmd.ends_with(" tick")
+    cmd.contains("papro") && cmd.ends_with(&format!(" {sub}"))
 }
 
-/// Put papro's tick hook into a Claude settings object (`command` Some), or take it out (None).
-/// Leaves every other key and hook alone; re-adding replaces rather than duplicates.
-/// Returns whether a papro hook was there before.
-fn set_tick_hook(settings: &mut Value, command: Option<&str>) -> Result<bool, String> {
+/// Put a papro hook (`papro <sub>` on `event`) into a Claude settings object (`command` Some),
+/// or take it out (None). Leaves every other key and hook alone; re-adding replaces rather than
+/// duplicates. Returns whether that papro hook was there before.
+fn set_hook(
+    settings: &mut Value,
+    event: &str,
+    sub: &str,
+    command: Option<&str>,
+) -> Result<bool, String> {
     let bad = |what: &str| format!("{what} isn't what Claude Code expects; fix it by hand first");
     let Some(root) = settings.as_object_mut() else {
         return Err(bad("the settings file"));
@@ -416,15 +436,15 @@ fn set_tick_hook(settings: &mut Value, command: Option<&str>) -> Result<bool, St
     let Some(hooks) = hooks.as_object_mut() else {
         return Err(bad("\"hooks\""));
     };
-    let mut entries = match hooks.remove("UserPromptSubmit") {
+    let mut entries = match hooks.remove(event) {
         None => vec![],
         Some(Value::Array(a)) => a,
-        Some(_) => return Err(bad("\"hooks.UserPromptSubmit\"")),
+        Some(_) => return Err(bad(&format!("\"hooks.{event}\""))),
     };
     let before: usize = entries.iter().map(|e| list(&e["hooks"]).len()).sum();
     for e in &mut entries {
         if let Some(hs) = e.get_mut("hooks").and_then(Value::as_array_mut) {
-            hs.retain(|h| !is_tick_hook(h));
+            hs.retain(|h| !is_papro_hook(h, sub));
         }
     }
     let after: usize = entries.iter().map(|e| list(&e["hooks"]).len()).sum();
@@ -438,7 +458,7 @@ fn set_tick_hook(settings: &mut Value, command: Option<&str>) -> Result<bool, St
             .push(json!({ "hooks": [{ "type": "command", "command": command, "timeout": 10 }] }));
     }
     if !entries.is_empty() {
-        hooks.insert("UserPromptSubmit".into(), Value::from(entries));
+        hooks.insert(event.into(), Value::from(entries));
     }
     if hooks.is_empty() {
         root.remove("hooks");
@@ -461,13 +481,16 @@ fn local_settings() -> Res<(String, PathBuf, Value)> {
     Ok((root, path, settings))
 }
 
-fn has_tick_hook(settings: &Value) -> bool {
-    list(&settings["hooks"]["UserPromptSubmit"])
-        .iter()
-        .any(|e| list(&e["hooks"]).iter().any(is_tick_hook))
+/// Whether every papro hook is in these settings.
+fn has_hooks(settings: &Value) -> bool {
+    HOOKS.iter().all(|(event, sub)| {
+        list(&settings["hooks"][*event])
+            .iter()
+            .any(|e| list(&e["hooks"]).iter().any(|h| is_papro_hook(h, sub)))
+    })
 }
 
-/// `papro join`: needs the tick hook in this repo first, so Claude hears from the pair
+/// `papro join`: needs papro's hooks in this repo first, so Claude hears from the pair
 /// from its first turn. Saves the URL, token and seat key (owner-only file).
 ///
 /// Once joined, this laptop stays joined until `papro leave` or a join to a different papro
@@ -491,9 +514,9 @@ fn join(
         );
     }
     let (_, path, settings) = local_settings()?;
-    if !has_tick_hook(&settings) {
+    if !has_hooks(&settings) {
         return Err(format!(
-            "no papro hook in {}: run `papro install` first, so Claude sees your partner each turn",
+            "papro's hooks aren't in {}: run `papro install` first, so Claude knows how to pair and sees your partner each turn",
             path.display()
         )
         .into());
@@ -546,21 +569,25 @@ fn join(
 /// per project and per person, and make sure git ignores it.
 fn install(add: bool, joined: bool) -> Res<()> {
     let (root, path, mut settings) = local_settings()?;
-    // Full path, so the hook works whether or not papro is on Claude's PATH.
-    let command = format!("'{}' tick", std::env::current_exe()?.display());
-    let had = set_tick_hook(&mut settings, add.then_some(command.as_str()))?;
+    // Full path, so the hooks work whether or not papro is on Claude's PATH.
+    let exe = std::env::current_exe()?;
+    let mut had = false;
+    for (event, sub) in HOOKS {
+        let command = format!("'{}' {sub}", exe.display());
+        had |= set_hook(&mut settings, event, sub, add.then_some(command.as_str()))?;
+    }
     if !add && !had {
-        println!("no papro hook in {}", path.display());
+        println!("no papro hooks in {}", path.display());
         return Ok(());
     }
     fs::create_dir_all(path.parent().ok_or("bad path")?)?;
     fs::write(&path, serde_json::to_string_pretty(&settings)? + "\n")?;
     if !add {
-        println!("removed the papro tick hook from {}", path.display());
+        println!("removed papro's hooks from {}", path.display());
         return Ok(());
     }
     println!(
-        "{} the papro tick hook in {}",
+        "{} papro's hooks in {}: the guide at session start, the tick on every prompt",
         if had { "updated" } else { "added" },
         path.display()
     );
@@ -600,6 +627,35 @@ fn install(add: bool, joined: bool) -> Res<()> {
         );
     }
     Ok(())
+}
+
+/// How to pair through papro, for a Claude `SessionStart` hook (start, resume, clear, compact).
+/// Local only, no server call, so it's instant and can't fail.
+fn guide(c: &Client, session: &Value) {
+    let project = c.project.as_deref().unwrap_or("this repo");
+    println!(
+        "papro: you're pair programming with another Claude Code session, through the `papro` CLI."
+    );
+    match str_of(&session["name"]) {
+        "" => println!(
+            "You haven't joined yet: ask your human for the `papro join` command (don't guess the URL)."
+        ),
+        me => println!("You are {me}, in project {project}."),
+    }
+    println!(
+        "Every prompt starts with a papro tick: the time, git ahead/behind, your partner's status and claims, and new messages. Read it and act on it."
+    );
+    println!(
+        "- Never work on a task your partner has claimed. Take work with `papro claim [id] --paths a,b` (the files or areas you'll edit; no id takes the next free task). Before touching anything else, widen it: `papro claim <id> --paths more`. If a path clashes, pick other work or ask your partner."
+    );
+    println!("- Finish with `papro done <id>`; hand work back with `papro unclaim <id>`.");
+    println!(
+        "- Plan work as tasks: `papro add \"<title>\" --paths a,b [--after 3,4] [--body \"...\"]`. See the board with `papro tasks`, both seats with `papro who`."
+    );
+    println!(
+        "- Keep `papro status \"<what you're doing>\"` current. Tell your partner anything that affects them with `papro send \"<message>\"`, and check `papro inbox` between steps of long work."
+    );
+    println!("- If the tick says you're behind the remote, pull before starting new work.");
 }
 
 /// Status lines for a Claude `UserPromptSubmit` hook. Every probe degrades to a line saying
@@ -811,7 +867,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tick_hook_merges_without_clobbering() {
+    fn hooks_merge_without_clobbering() {
         let mut s = json!({
             "env": { "A": "1" },
             "hooks": {
@@ -819,23 +875,29 @@ mod tests {
                 "Stop": [{ "hooks": [{ "type": "command", "command": "bye" }] }]
             }
         });
-        assert!(!set_tick_hook(&mut s, Some("'/bin/papro' tick")).unwrap());
+        let ups = "UserPromptSubmit";
+        assert!(!set_hook(&mut s, ups, "tick", Some("'/bin/papro' tick")).unwrap());
         assert!(
-            set_tick_hook(&mut s, Some("'/new/papro' tick")).unwrap(),
+            set_hook(&mut s, ups, "tick", Some("'/new/papro' tick")).unwrap(),
             "re-adding replaces"
         );
-        let ups = s["hooks"]["UserPromptSubmit"].as_array().unwrap();
-        assert_eq!(ups.len(), 2, "other hook kept, ours not duplicated");
-        assert_eq!(ups[1]["hooks"][0]["command"], "'/new/papro' tick");
+        assert!(!has_hooks(&s), "the guide hook is still missing");
+        set_hook(&mut s, "SessionStart", "guide", Some("'/new/papro' guide")).unwrap();
+        assert!(has_hooks(&s));
+        let list = s["hooks"][ups].as_array().unwrap();
+        assert_eq!(list.len(), 2, "other hook kept, ours not duplicated");
+        assert_eq!(list[1]["hooks"][0]["command"], "'/new/papro' tick");
         assert_eq!(s["env"]["A"], "1");
 
-        assert!(set_tick_hook(&mut s, None).unwrap());
-        assert_eq!(s["hooks"]["UserPromptSubmit"].as_array().unwrap().len(), 1);
+        assert!(set_hook(&mut s, ups, "tick", None).unwrap());
+        assert!(set_hook(&mut s, "SessionStart", "guide", None).unwrap());
+        assert_eq!(s["hooks"][ups].as_array().unwrap().len(), 1);
+        assert!(s["hooks"].get("SessionStart").is_none(), "no empty husks");
         assert_eq!(s["hooks"]["Stop"][0]["hooks"][0]["command"], "bye");
 
         let mut only_ours = json!({});
-        set_tick_hook(&mut only_ours, Some("'/bin/papro' tick")).unwrap();
-        set_tick_hook(&mut only_ours, None).unwrap();
+        set_hook(&mut only_ours, ups, "tick", Some("'/bin/papro' tick")).unwrap();
+        set_hook(&mut only_ours, ups, "tick", None).unwrap();
         assert_eq!(
             only_ours,
             json!({}),
@@ -843,7 +905,7 @@ mod tests {
         );
 
         assert!(
-            set_tick_hook(&mut json!({ "hooks": [] }), None).is_err(),
+            set_hook(&mut json!({ "hooks": [] }), ups, "tick", None).is_err(),
             "odd shapes are refused, not overwritten"
         );
     }

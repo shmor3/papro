@@ -30,7 +30,7 @@ papro is one binary. One machine runs `papro serve`, and both machines use the o
    - **Behind a reverse proxy or in a container:** pass `--public-url https://papro.example.com` (or set `PAPRO_PUBLIC_URL`), so the commands it prints carry the address people actually use. The CLI accepts `https://` URLs.
    - **Data:** everything is one SQLite file (`--db`, default `./papro.db`).
 
-3. **Each of you, inside the repo: install the hook, then join.** The order matters: `join` refuses until the repo has the tick hook, so Claude sees your partner from its first turn.
+3. **Each of you, inside the repo: install the hooks, then join.** `papro install` sets Claude up: at session start Claude gets papro's guide (how to pair, and the commands), and every prompt begins with the tick (your partner's status, claims and messages). The order matters: `join` refuses until the hooks are in, so Claude knows how to pair from its first turn. There's nothing to add to `CLAUDE.md`.
 
    ```sh
    papro install
@@ -81,8 +81,9 @@ To see the **live log**, open the server's address in a browser. It shows every 
 | `papro status "<what you're doing>"` | Set your status |
 | `papro who` | Show both seats in this project, with status, claimed tasks and the paths they hold |
 | `papro log [-n 30]` / `papro watch` | Show this project's recent activity, or stream it live |
+| `papro guide` | How to pair through papro, written for Claude (the session-start hook) |
 | `papro tick [--no-fetch]` | One-shot status for a Claude hook (see below) |
-| `papro install` / `papro uninstall` | Turn the per-turn tick hook on or off in this repo, for you only |
+| `papro install` / `papro uninstall` | Turn papro's Claude hooks (guide + tick) on or off in this repo, for you only |
 
 ### Claiming a task
 
@@ -97,9 +98,29 @@ To see the **live log**, open the server's address in a browser. It shows every 
 
 ## Using it from Claude
 
-### The per-turn tick
+`papro install` puts two hooks in the repo. That's all Claude needs:
 
-`papro tick` prints a short status. Run as a Claude Code `UserPromptSubmit` hook, it lands in Claude's context on every prompt:
+| When | Runs | Gives Claude |
+|---|---|---|
+| Session start (and resume, clear, compact) | `papro guide` | How to pair: who it is, the rules, the commands |
+| Every prompt | `papro tick` | Time, git ahead/behind, partner's status and claims, new messages |
+
+### The guide
+
+```
+papro: you're pair programming with another Claude Code session, through the `papro` CLI.
+You are ryan, in project web-app.
+Every prompt starts with a papro tick: the time, git ahead/behind, your partner's status and claims, and new messages. Read it and act on it.
+- Never work on a task your partner has claimed. Take work with `papro claim [id] --paths a,b` (the files or areas you'll edit; no id takes the next free task). Before touching anything else, widen it: `papro claim <id> --paths more`. If a path clashes, pick other work or ask your partner.
+- Finish with `papro done <id>`; hand work back with `papro unclaim <id>`.
+- Plan work as tasks: `papro add "<title>" --paths a,b [--after 3,4] [--body "..."]`. See the board with `papro tasks`, both seats with `papro who`.
+- Keep `papro status "<what you're doing>"` current. Tell your partner anything that affects them with `papro send "<message>"`, and check `papro inbox` between steps of long work.
+- If the tick says you're behind the remote, pull before starting new work.
+```
+
+It reads only local state, so it's instant, and it never fails.
+
+### The tick
 
 ```
 time 2026-12-17 14:03 EST
@@ -115,30 +136,13 @@ papro web-app (you: ryan)
 - **Messages.** Each one shows once and is then marked read.
 - **It never blocks a prompt.** If something fails (not joined, server unreachable), `tick` prints a line saying so and still exits 0.
 
-To turn it on, run this inside each repo you pair on (each of you does this in your own clone):
+### How the hooks are installed
 
-```sh
-papro install      # writes the hook to <repo>/.claude/settings.local.json
-```
-
-- **Per project and per person.** `settings.local.json` is Claude Code's personal settings file for one project. If git isn't already ignoring it, `install` adds it to `.git/info/exclude`, so nothing gets committed and other people who clone the repo don't get the hook.
-- **Safe to rerun.** Your other settings and hooks are kept, and installing again replaces papro's hook instead of adding a second one.
-- **Uses the binary's full path.** The hook doesn't depend on Claude's PATH. If you move or reinstall papro (for example after `cargo install --path .`), run `papro install` again.
-- **Loading it.** New Claude sessions in the repo pick it up. In a session that's already running, open `/hooks` once.
-- **`papro uninstall`** removes only papro's hook.
-
-### Instructions for Claude
-
-Add something like this to the project's `CLAUDE.md`:
-
-```md
-We pair with another engineer's Claude session through the `papro` CLI.
-- If papro says "not joined", ask your human for the `papro join` command. Don't guess the URL.
-- At the start and between steps: `papro inbox`, `papro who`, `papro tasks`.
-- Take work with `papro claim` and never work on a task your partner has claimed. Finish it with `papro done <id>`.
-- Claim with the paths you'll edit (`papro claim <id> --paths a,b`), and widen the claim before touching anything else. If a path clashes, pick other work or `papro send` your partner.
-- Keep `papro status "<what you're doing>"` current, and tell your pair about decisions that affect them with `papro send`.
-```
+- **Per project and per person.** The hooks go in `<repo>/.claude/settings.local.json`, Claude Code's personal settings file for one project. If git isn't already ignoring it, `install` adds it to `.git/info/exclude`, so nothing gets committed and other people who clone the repo don't get the hooks.
+- **Safe to rerun.** Your other settings and hooks are kept, and installing again replaces papro's hooks instead of adding second copies.
+- **Uses the binary's full path.** The hooks don't depend on Claude's PATH. If you move papro, run `papro install` again.
+- **Loading them.** New Claude sessions in the repo pick them up. In a session that's already running, open `/hooks` once.
+- **`papro uninstall`** removes only papro's hooks.
 
 ## Security
 
