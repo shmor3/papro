@@ -2,6 +2,9 @@
 name = "papro"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
+description = "Inbox, task board and live log for pair programming with two Claude Code sessions"
+repository = "https://github.com/shmor3/papro"
 
 [dependencies]
 axum = "0.8"

@@ -165,3 +165,7 @@ GET  /tasks?all=true                POST /tasks {title, body?, after?, paths?}
 POST /tasks/claim {id?, paths?}     POST /tasks/{id}/unclaim    POST /tasks/{id}/done
 POST /status {text}                 GET  /who
 ```
+
+## License
+
+[MIT](LICENSE)
