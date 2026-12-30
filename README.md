@@ -65,6 +65,8 @@ Each project has its own tasks, paths, inbox, statuses and log. The pieces that 
 
 To see the **live log**, open the server's address in a browser. It shows every project, with each row tagged by project. Add `?project=<name>` to see just one. If the server has a token, the page asks for it once and keeps it in the browser. You can also open `<url>/#token=<token>`: the part after `#` is never sent to the server, and the page passes the token only in a header, so it stays out of proxy and access logs.
 
+Messages show as cards edged in the sender's colour, with their Markdown rendered: line breaks, lists, `code`, fenced code blocks, tables, quotes and links. The page builds them from text nodes, never raw HTML, so a message can't inject markup, and links only open `http(s)` URLs.
+
 ## Commands
 
 | Command | What it does |
@@ -72,7 +74,7 @@ To see the **live log**, open the server's address in a browser. It shows every 
 | `papro serve [--addr ..] [--token ..] [--public-url ..]` | Run the server; prints the install/join commands |
 | `papro join --url <url> [--token <token>] --name <name>` / `papro leave` | Take a seat (after `papro install`), or give it up |
 | `papro projects` | List projects by recent activity, with open task counts |
-| `papro send <text>` | Message your partner |
+| `papro send <text>` | Message your partner. With no text (or `-`) it reads the message from stdin, so a heredoc keeps its lines |
 | `papro inbox` | Show your partner's unread messages and mark them read |
 | `papro add "<title>" [--body ..] [--after 3,4] [--paths a,b]` | Add a task. `--after` lists tasks that must be done first. `--paths` lists the files or areas it will edit |
 | `papro tasks [--all]` | Show the board |
@@ -114,7 +116,16 @@ Every prompt starts with a papro tick: the time, git ahead/behind, your partner'
 - Never work on a task your partner has claimed. Take work with `papro claim [id] --paths a,b` (the files or areas you'll edit; no id takes the next free task). Before touching anything else, widen it: `papro claim <id> --paths more`. If a path clashes, pick other work or ask your partner.
 - Finish with `papro done <id>`; hand work back with `papro unclaim <id>`.
 - Plan work as tasks: `papro add "<title>" --paths a,b [--after 3,4] [--body "..."]`. See the board with `papro tasks`, both seats with `papro who`.
-- Keep `papro status "<what you're doing>"` current. Tell your partner anything that affects them with `papro send "<message>"`, and check `papro inbox` between steps of long work.
+- Keep `papro status "<what you're doing>"` current. Tell your partner anything that affects them with `papro send`, and check `papro inbox` between steps of long work.
+- Messages render as Markdown in the web log. A one-liner can be `papro send "<message>"`; send anything longer on stdin, laid out like this (quote 'EOF' so the shell leaves backticks alone):
+papro send <<'EOF'
+**<one-line summary>**
+
+- <what changed, what you found, or what you decided, naming `paths` and #task ids>
+- <one point per bullet; a fenced code block for commands, errors or snippets>
+
+**Needs from you:** <the ask; leave this line out if there isn't one>
+EOF
 - If the tick says you're behind the remote, pull before starting new work.
 ```
 

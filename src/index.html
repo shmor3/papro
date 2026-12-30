@@ -12,11 +12,41 @@
   #state.live { color: #6c6; }
   #log { padding: 8px 14px; }
   .row { display: flex; gap: 12px; }
+  .row.message { margin: 6px 0; }
   .time { color: #777; flex: none; }
   .project { flex: none; min-width: 10ch; color: #888; }
   .who { flex: none; min-width: 8ch; font-weight: bold; }
   .text { white-space: pre-wrap; word-break: break-word; }
-  .message .text { color: #9cf; }
+
+  /* A message is Markdown, drawn as a card edged in the sender's colour */
+  .md { flex: 1; min-width: 0; white-space: normal; color: #e4e4e4; background: #191c21; border-left: 3px solid #9cf; border-radius: 0 4px 4px 0; padding: 4px 12px; }
+  .md > :first-child { margin-top: 0; }
+  .md > :last-child { margin-bottom: 0; }
+  .md p, .md li, .md td, .md th { white-space: pre-wrap; }
+  .md p, .md ul, .md ol, .md pre, .md blockquote, .md .table { margin: 6px 0; }
+  .md h3, .md h4, .md h5, .md h6 { margin: 10px 0 4px; font-size: 1em; color: #9cf; }
+  .md h3 { font-size: 1.1em; }
+  .md ul, .md ol { padding-left: 3ch; }
+  .md ul ul, .md ul ol, .md ol ul, .md ol ol { margin: 2px 0; }
+  .md li::marker { color: #9cf; }
+  .md li.check { list-style: none; margin-left: -2ch; }
+  .md strong { color: #fff; }
+  .md em { color: #cde; }
+  .md del { color: #888; }
+  .md a { color: #7ab7ff; }
+  .md code { background: #262a31; color: #e6c07b; padding: 0 4px; border-radius: 3px; }
+  .md pre { background: #0d0f12; border: 1px solid #2a2f37; border-radius: 4px; padding: 8px 10px; overflow-x: auto; }
+  .md pre code { background: none; color: #cfd6df; padding: 0; white-space: pre; }
+  .md blockquote { margin-left: 0; padding-left: 10px; border-left: 2px solid #444; color: #aaa; }
+  .md hr { border: 0; border-top: 1px solid #333; margin: 8px 0; }
+  .md .table { overflow-x: auto; }
+  .md table { border-collapse: collapse; }
+  .md th, .md td { border: 1px solid #333; padding: 2px 8px; text-align: left; vertical-align: top; }
+  .md th { color: #9cf; background: #1f232a; }
+  @media (max-width: 640px) {
+    .row.message { flex-wrap: wrap; row-gap: 2px; }
+    .md { flex-basis: 100%; }
+  }
   .task .text { color: #fc6; }
   .status .text { color: #aaa; font-style: italic; }
   .seat .text { color: #8d8; }
@@ -43,17 +73,188 @@
   const hue = name => hues[name] ??= (Object.keys(hues).length * 137) % 360;
   const setState = (text, live) => { state.textContent = text; state.className = live ? 'live' : ''; };
 
+  const el = (tag, cls) => {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    return n;
+  };
+
+  // ---------- Markdown, for message bodies ----------
+  // Every piece of user text goes in as a text node (never innerHTML: messages are user text),
+  // and links only ever point at http(s) URLs. A line break in a message stays a line break.
+  const INLINE = new RegExp([
+    /`([^`\n]+)`/,                                // 1 code
+    /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/,        // 2 text, 3 url
+    /\*\*(?=\S)([^\n]*?\S)\*\*/,                      // 4 bold
+    /(?<!\w)__(?=\S)([^\n]*?\S)__(?!\w)/,              // 5 bold
+    /~~(?=\S)([^\n]*?\S)~~/,                         // 6 strikethrough
+    /\*(?=[^\s*])([^*\n]*?[^\s*])\*/,                 // 7 italic
+    /(?<!\w)_(?=[^\s_])([^_\n]*?[^\s_])_(?!\w)/,       // 8 italic, but not snake_case
+    /(https?:\/\/[^\s<>]*[^\s<>.,;:!?'")\]])/,          // 9 bare URL
+  ].map(r => r.source).join('|'), 'g');
+
+  function link(href, into) {
+    const a = el('a');
+    a.href = href;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    into.append(a);
+    return a;
+  }
+
+  function inline(text, into) {
+    let at = 0;
+    for (const m of text.matchAll(INLINE)) {
+      into.append(text.slice(at, m.index));
+      at = m.index + m[0].length;
+      const strong = m[4] ?? m[5], em = m[7] ?? m[8];
+      if (m[1] !== undefined) into.appendChild(el('code')).textContent = m[1];
+      else if (m[2] !== undefined) inline(m[2], link(m[3], into));
+      else if (strong !== undefined) inline(strong, into.appendChild(el('strong')));
+      else if (m[6] !== undefined) inline(m[6], into.appendChild(el('del')));
+      else if (em !== undefined) inline(em, into.appendChild(el('em')));
+      else link(m[9], into).textContent = m[9];
+    }
+    into.append(text.slice(at));
+  }
+
+  const FENCE = /^\s*(`{3,}|~{3,})\s*(\S*)/;
+  const HEADING = /^ {0,3}(#{1,6})\s+(.*?)(?:\s+#+)?\s*$/;
+  const RULE = /^ {0,3}([-*_])(?:\s*\1){2,}\s*$/;
+  const QUOTE = /^ {0,3}> ?(.*)$/;
+  const ITEM = /^(\s*)([-*+]|\d{1,9}[.)])\s+(.*)$/;
+  const TABLE_RULE = /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/;
+  const isTable = (lines, i) =>
+    lines[i].includes('|') && i + 1 < lines.length && lines[i + 1].includes('|') && TABLE_RULE.test(lines[i + 1]);
+  const startsBlock = (lines, i) =>
+    [FENCE, HEADING, RULE, QUOTE, ITEM].some(r => r.test(lines[i])) || isTable(lines, i);
+
+  function blocks(lines, into) {
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+      let m;
+      if (!line.trim()) {
+        i++;
+      } else if ((m = line.match(FENCE))) {
+        const indent = line.match(/^\s*/)[0].length;
+        const body = [];
+        for (i++; i < lines.length && !lines[i].trim().startsWith(m[1]); i++) {
+          body.push(lines[i].replace(new RegExp(`^ {0,${indent}}`), ''));
+        }
+        i++; // the closing fence
+        const pre = into.appendChild(el('pre'));
+        if (m[2]) pre.title = m[2];
+        pre.append(el('code'));
+        pre.firstChild.textContent = body.join('\n');
+      } else if ((m = line.match(HEADING))) {
+        inline(m[2], into.appendChild(el('h' + Math.min(m[1].length + 2, 6))));
+        i++;
+      } else if (RULE.test(line)) {
+        into.append(el('hr'));
+        i++;
+      } else if (QUOTE.test(line)) {
+        const inner = [];
+        while (i < lines.length && (m = lines[i].match(QUOTE))) inner.push(m[1]), i++;
+        blocks(inner, into.appendChild(el('blockquote')));
+      } else if (ITEM.test(line)) {
+        i = list(lines, i, into);
+      } else if (isTable(lines, i)) {
+        i = table(lines, i, into);
+      } else {
+        const para = [line.trim()];
+        for (i++; i < lines.length && lines[i].trim() && !startsBlock(lines, i); i++) para.push(lines[i].trim());
+        inline(para.join('\n'), into.appendChild(el('p')));
+      }
+    }
+  }
+
+  // Nesting follows indentation. An indented line under an item continues it.
+  function list(lines, i, into) {
+    const open = []; // {indent, ordered, list, li}, outermost first
+    while (i < lines.length) {
+      const line = lines[i];
+      const m = line.match(ITEM);
+      if (m) {
+        const indent = m[1].replace(/\t/g, '    ').length;
+        const ordered = /\d/.test(m[2]);
+        while (open.length && indent < open.at(-1).indent) open.pop();
+        let top = open.at(-1);
+        if (top && indent === top.indent && ordered !== top.ordered) open.pop(), top = open.at(-1);
+        if (!top || indent > top.indent) {
+          const l = el(ordered ? 'ol' : 'ul');
+          if (ordered && parseInt(m[2]) !== 1) l.start = parseInt(m[2]);
+          (top ? top.li : into).append(l);
+          open.push(top = { indent, ordered, list: l, li: null });
+        }
+        const li = top.list.appendChild(el('li'));
+        let text = m[3];
+        const box = text.match(/^\[([ xX])\]\s+/);
+        if (box) {
+          li.className = 'check';
+          li.append(box[1] === ' ' ? '☐ ' : '☑ ');
+          text = text.slice(box[0].length);
+        }
+        inline(text, li);
+        top.li = li;
+        i++;
+      } else if (!line.trim()) {
+        let j = i + 1;
+        while (j < lines.length && !lines[j].trim()) j++;
+        if (j < lines.length && /^\s/.test(lines[j]) && !FENCE.test(lines[j]) || ITEM.test(lines[j] ?? '')) i = j;
+        else break;
+      } else if (/^\s/.test(line) && !FENCE.test(line)) {
+        const li = open.at(-1).li;
+        li.append('\n');
+        inline(line.trim(), li);
+        i++;
+      } else break;
+    }
+    return i;
+  }
+
+  function table(lines, i, into) {
+    const cells = line => line.trim().replace(/^\||\|$/g, '').split('|').map(c => c.trim());
+    const align = cells(lines[i + 1]).map(c =>
+      c.endsWith(':') ? (c.startsWith(':') ? 'center' : 'right') : '');
+    const t = into.appendChild(el('div', 'table')).appendChild(el('table'));
+    const row = (line, section, tag) => {
+      const tr = section.appendChild(el('tr'));
+      cells(line).forEach((c, k) => {
+        const cell = tr.appendChild(el(tag));
+        if (align[k]) cell.style.textAlign = align[k];
+        inline(c, cell);
+      });
+    };
+    row(lines[i], t.appendChild(el('thead')), 'th');
+    const body = t.appendChild(el('tbody'));
+    for (i += 2; i < lines.length && lines[i].includes('|'); i++) row(lines[i], body, 'td');
+    return i;
+  }
+
+  function markdown(src) {
+    const box = el('div', 'text md');
+    blocks(src.replace(/\r\n?/g, '\n').split('\n'), box);
+    return box;
+  }
+
   function show(e) {
     const atBottom = innerHeight + scrollY >= document.body.scrollHeight - 40;
-    const row = document.createElement('div');
-    row.className = 'row ' + e.kind;
-    const parts = [['time', new Date(e.ts * 1000).toLocaleTimeString()], ['project', e.project || '·'], ['who', e.actor], ['text', e.text]];
-    for (const [cls, txt] of parts) {
-      const span = document.createElement('span');
-      span.className = cls;
-      span.textContent = txt; // never innerHTML: messages are user text
-      if (cls === 'who') span.style.color = `hsl(${hue(e.actor)} 70% 65%)`;
-      row.append(span);
+    const row = el('div', 'row ' + e.kind);
+    const cell = (cls, txt) => {
+      const span = row.appendChild(el('span', cls));
+      span.textContent = txt;
+      return span;
+    };
+    const color = `hsl(${hue(e.actor)} 70% 65%)`;
+    cell('time', new Date(e.ts * 1000).toLocaleTimeString());
+    cell('project', e.project || '·');
+    cell('who', e.actor).style.color = color;
+    if (e.kind === 'message') {
+      // The server logs a message as "says: <body>"; the card already says it's a message.
+      row.appendChild(markdown(e.text.replace(/^says: /, ''))).style.borderLeftColor = color;
+    } else {
+      cell('text', e.text);
     }
     log.append(row);
     if (atBottom) scrollTo(0, document.body.scrollHeight);

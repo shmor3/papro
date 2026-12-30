@@ -6,7 +6,7 @@ use server::{now, str_of};
 use std::{
     error::Error,
     fs,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, IsTerminal, Read},
     path::PathBuf,
     process::{Command, Stdio},
     thread,
@@ -61,11 +61,9 @@ enum Cmd {
     Leave,
     /// Projects with activity, most recent first
     Projects,
-    /// Message your partner
-    Send {
-        #[arg(required = true, num_args = 1..)]
-        body: Vec<String>,
-    },
+    /// Message your partner. With no text (or `-`) it reads the message from stdin, lines and
+    /// all: `papro send <<'EOF'` ... `EOF`. The web log renders it as Markdown
+    Send { body: Vec<String> },
     /// Show your partner's unread messages and mark them read
     Inbox,
     /// Add a task
@@ -209,7 +207,12 @@ fn run(cli: Cli) -> Res<()> {
             }
         }
         Cmd::Send { body } => {
-            c.post("/messages", json!({ "body": body.join(" ") }))?;
+            let body = match body.as_slice() {
+                [] => stdin_body()?,
+                [dash] if dash == "-" => stdin_body()?,
+                words => words.join(" "),
+            };
+            c.post("/messages", json!({ "body": body }))?;
             println!("sent");
         }
         Cmd::Inbox => {
@@ -222,7 +225,7 @@ fn run(cli: Cli) -> Res<()> {
                     "[{} ago] {}: {}",
                     ago(&m["ts"]),
                     str_of(&m["sender"]),
-                    str_of(&m["body"])
+                    hang(str_of(&m["body"]))
                 );
             }
         }
@@ -629,6 +632,19 @@ fn install(add: bool, joined: bool) -> Res<()> {
     Ok(())
 }
 
+/// How messages should look. Your partner reads them in the tick, and people read them in the
+/// web log, which renders Markdown; the quoted heredoc keeps lines and `backticks` intact.
+const MESSAGE_TEMPLATE: &str = "\
+- Messages render as Markdown in the web log. A one-liner can be `papro send \"<message>\"`; send anything longer on stdin, laid out like this (quote 'EOF' so the shell leaves backticks alone):
+papro send <<'EOF'
+**<one-line summary>**
+
+- <what changed, what you found, or what you decided, naming `paths` and #task ids>
+- <one point per bullet; a fenced code block for commands, errors or snippets>
+
+**Needs from you:** <the ask; leave this line out if there isn't one>
+EOF";
+
 /// How to pair through papro, for a Claude `SessionStart` hook (start, resume, clear, compact).
 /// Local only, no server call, so it's instant and can't fail.
 fn guide(c: &Client, session: &Value) {
@@ -653,8 +669,9 @@ fn guide(c: &Client, session: &Value) {
         "- Plan work as tasks: `papro add \"<title>\" --paths a,b [--after 3,4] [--body \"...\"]`. See the board with `papro tasks`, both seats with `papro who`."
     );
     println!(
-        "- Keep `papro status \"<what you're doing>\"` current. Tell your partner anything that affects them with `papro send \"<message>\"`, and check `papro inbox` between steps of long work."
+        "- Keep `papro status \"<what you're doing>\"` current. Tell your partner anything that affects them with `papro send`, and check `papro inbox` between steps of long work."
     );
+    println!("{MESSAGE_TEMPLATE}");
     println!("- If the tick says you're behind the remote, pull before starting new work.");
 }
 
@@ -723,7 +740,7 @@ fn tick(c: &Client, session: &Value, do_fetch: bool) {
             "  message from {} ({} ago): {}",
             str_of(&m["sender"]),
             ago(&m["ts"]),
-            str_of(&m["body"])
+            hang(str_of(&m["body"]))
         );
     }
 }
@@ -844,7 +861,30 @@ fn ago(ts: &Value) -> String {
 }
 
 fn fmt_event(e: &Value) -> String {
-    format!("{}: {}", str_of(&e["actor"]), str_of(&e["text"]))
+    format!("{}: {}", str_of(&e["actor"]), hang(str_of(&e["text"])))
+}
+
+/// Indents every line after the first, so a multi-line message reads as one block under
+/// the line that introduces it.
+fn hang(text: &str) -> String {
+    let mut lines = text.lines();
+    let first = lines.next().unwrap_or_default().to_string();
+    lines.fold(first, |out, line| match line {
+        "" => out + "\n",
+        _ => out + "\n    " + line,
+    })
+}
+
+/// A message piped in. Read from a heredoc, it keeps its lines, and quoting the delimiter
+/// (`<<'EOF'`) stops the shell from running `backticks` in it as commands.
+fn stdin_body() -> Res<String> {
+    let mut stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        return Err("nothing to send: give the message as arguments, or pipe it in (papro send <<'EOF' ... EOF)".into());
+    }
+    let mut body = String::new();
+    stdin.read_to_string(&mut body)?;
+    Ok(body)
 }
 
 fn fmt_task(t: &Value) -> String {
