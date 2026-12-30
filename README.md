@@ -65,7 +65,7 @@ Each project has its own tasks, paths, inbox, statuses and log. The pieces that 
 
 To see the **live log**, open the server's address in a browser. It shows every project, with each row tagged by project. Add `?project=<name>` to see just one. If the server has a token, the page asks for it once and keeps it in the browser. You can also open `<url>/#token=<token>`: the part after `#` is never sent to the server, and the page passes the token only in a header, so it stays out of proxy and access logs.
 
-Messages show as cards edged in the sender's colour, with their Markdown rendered: line breaks, lists, `code`, fenced code blocks, tables, quotes and links. The page builds them from text nodes, never raw HTML, so a message can't inject markup, and links only open `http(s)` URLs.
+Messages show as cards tinted in the sender's colour, with their Markdown rendered: line breaks, lists, `code`, fenced code blocks, tables, quotes and links. The page builds them from text nodes, never raw HTML, so a message can't inject markup, and links only open `http(s)` URLs. Everything else (joins and leaves, statuses, and each task action: added, claimed, widened, gave back, done, unblocked) is a quieter one-line notice with its own badge, so messages stand out at a glance.
 
 ## Commands
 
@@ -105,7 +105,7 @@ Messages show as cards edged in the sender's colour, with their Markdown rendere
 | When | Runs | Gives Claude |
 |---|---|---|
 | Session start (and resume, clear, compact) | `papro guide` | How to pair: who it is, the rules, the commands |
-| Every prompt | `papro tick` | Time, git ahead/behind, partner's status and claims, new messages |
+| Every prompt | `papro tick` | Time, git ahead/behind, partner's status and claims, new messages, and the guide again once if it changed since the session read it |
 
 ### The guide
 
@@ -145,6 +145,7 @@ papro web-app (you: ryan)
 
 - **Git line.** It comes after a quick `git fetch`, capped at 3 seconds and never prompting for a password. If your partner has pushed, you'll see "behind". `--no-fetch` skips the fetch and uses the last-fetched state.
 - **Messages.** Each one shows once and is then marked read.
+- **Updates reach running sessions.** papro remembers which guide each Claude session has read (a hash per session id, in `~/.papro/guides/`). If papro is updated under a running session, or its hooks are installed mid-session, the next tick prints the current guide once, so nobody has to restart or `/clear`.
 - **It never blocks a prompt.** If something fails (not joined, server unreachable), `tick` prints a line saying so and still exits 0.
 
 ### How the hooks are installed

@@ -19,7 +19,7 @@
   .text { white-space: pre-wrap; word-break: break-word; }
 
   /* A message is Markdown, drawn as a card edged in the sender's colour */
-  .md { flex: 1; min-width: 0; white-space: normal; color: #e4e4e4; background: #191c21; border-left: 3px solid #9cf; border-radius: 0 4px 4px 0; padding: 4px 12px; }
+  .md { flex: 1; min-width: 0; white-space: normal; color: #e4e4e4; background: hsl(var(--hue, 210) 22% 12%); border-left: 3px solid hsl(var(--hue, 210) 70% 65%); border-radius: 0 4px 4px 0; padding: 4px 12px; }
   .md > :first-child { margin-top: 0; }
   .md > :last-child { margin-bottom: 0; }
   .md p, .md li, .md td, .md th { white-space: pre-wrap; }
@@ -47,9 +47,24 @@
     .row.message { flex-wrap: wrap; row-gap: 2px; }
     .md { flex-basis: 100%; }
   }
-  .task .text { color: #fc6; }
-  .status .text { color: #aaa; font-style: italic; }
-  .seat .text { color: #8d8; }
+
+  /* Everything that isn't a message is a notice: quieter than a message card, with a badge per kind
+     (and per action, for tasks), so the two never blur together. */
+  .notice { color: #8a8a8a; }
+  .badge { display: inline-block; min-width: 12ch; margin-right: 8px; padding: 0 6px; border: 1px solid; border-radius: 3px; font-size: 11px; line-height: 17px; text-align: center; font-style: normal; }
+  .ref { color: #e4e4e4; font-weight: bold; }
+  .seat .badge { color: #6c6; }
+  .seat .notice { color: #7a7; }
+  .seat.out .badge { color: #e77; }
+  .seat.out .notice { color: #b77; }
+  .status .badge { color: #a99cf0; }
+  .status .notice { color: #a0a0b4; font-style: italic; }
+  .task .badge { color: #fc6; }
+  .task.added .badge { color: #7ab7ff; }
+  .task.widened .badge { color: #d9a55b; }
+  .task.returned .badge { color: #9a9a9a; }
+  .task.unblocked .badge { color: #6cd; }
+  .task.finished .badge { color: #111; background: #6c6; border-color: #6c6; }
 </style>
 </head>
 <body>
@@ -238,6 +253,41 @@
     return box;
   }
 
+  // A notice's badge and variant. Task notices take their action from the server's wording
+  // (server.rs, `emit(.., "task", ..)`); an unknown kind still gets a badge with its name.
+  const TASK_ACTIONS = [
+    [/^added task/, 'added', '+ added'],
+    [/^claimed task/, 'claimed', '▸ claimed'],
+    [/now also covers/, 'widened', '⊕ widened'],
+    [/^gave back task/, 'returned', '↩ gave back'],
+    [/^finished task/, 'finished', '✓ done'],
+    [/is now unblocked/, 'unblocked', '⇢ unblocked'],
+  ];
+  function describe(e) {
+    if (e.kind === 'task') {
+      const hit = TASK_ACTIONS.find(([re]) => re.test(e.text));
+      return hit ? { variant: hit[1], badge: hit[2], text: e.text } : { badge: 'task', text: e.text };
+    }
+    if (e.kind === 'status') return { badge: '✎ status', text: e.text.replace(/^status: /, '') };
+    if (e.kind === 'seat') {
+      const left = e.text.startsWith('left');
+      return { variant: left ? 'out' : 'in', badge: left ? '◂ left' : '▸ joined', text: e.text };
+    }
+    return { badge: e.kind, text: e.text };
+  }
+
+  // Task ids stand out in a notice, so "#12" is easy to spot and match up.
+  function notice(e) {
+    const { variant, badge, text } = describe(e);
+    const box = el('span', 'text notice');
+    box.appendChild(el('span', 'badge')).textContent = badge;
+    text.split(/(#\d+)/).forEach((part, i) => {
+      if (i % 2) box.appendChild(el('span', 'ref')).textContent = part;
+      else box.append(part);
+    });
+    return { box, variant };
+  }
+
   function show(e) {
     const atBottom = innerHeight + scrollY >= document.body.scrollHeight - 40;
     const row = el('div', 'row ' + e.kind);
@@ -252,9 +302,11 @@
     cell('who', e.actor).style.color = color;
     if (e.kind === 'message') {
       // The server logs a message as "says: <body>"; the card already says it's a message.
-      row.appendChild(markdown(e.text.replace(/^says: /, ''))).style.borderLeftColor = color;
+      row.appendChild(markdown(e.text.replace(/^says: /, ''))).style.setProperty('--hue', hue(e.actor));
     } else {
-      cell('text', e.text);
+      const { box, variant } = notice(e);
+      if (variant) row.classList.add(variant);
+      row.append(box);
     }
     log.append(row);
     if (atBottom) scrollTo(0, document.body.scrollHeight);

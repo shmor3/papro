@@ -7,7 +7,7 @@ use std::{
     error::Error,
     fs,
     io::{BufRead, BufReader, IsTerminal, Read},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -132,6 +132,9 @@ fn main() {
     }
 }
 
+const GUIDE_CHANGED: &str = "papro's guide has changed since this session read it (papro was \
+    updated, or its hooks came in mid-session). This is the current guide; follow it instead:";
+
 const NOT_JOINED: &str = "not joined: in the repo, run `papro install`, then \
     `papro join --url <url> --name <name>` (papro serve prints both; add --token if it has one)";
 
@@ -147,11 +150,25 @@ fn run(cli: Cli) -> Res<()> {
     // These don't need a seat, so they come before the joined check.
     match cli.cmd {
         Cmd::Tick { no_fetch } => {
+            let hook = hook_session_id();
             tick(&c, &session, !no_fetch);
+            // A running session keeps the guide it started with. If papro has changed since
+            // (or the hooks came in mid-session), hand it the current guide, once.
+            if let Some(id) = hook {
+                let (dir, text) = (guides_dir(), guide_text(&c, &session));
+                if guide_is_new(&dir, &id, &text) {
+                    println!("{GUIDE_CHANGED}\n{text}");
+                    guide_read(&dir, &id, &text);
+                }
+            }
             return Ok(());
         }
         Cmd::Guide => {
-            guide(&c, &session);
+            let text = guide_text(&c, &session);
+            println!("{text}");
+            if let Some(id) = hook_session_id() {
+                guide_read(&guides_dir(), &id, &text);
+            }
             return Ok(());
         }
         Cmd::Install => return install(true, !session.is_null()),
@@ -645,34 +662,85 @@ papro send <<'EOF'
 **Needs from you:** <the ask; leave this line out if there isn't one>
 EOF";
 
-/// How to pair through papro, for a Claude `SessionStart` hook (start, resume, clear, compact).
+/// How to pair through papro: what the `SessionStart` hook prints (start, resume, clear, compact),
+/// and what the tick prints again once papro has changed under a running session.
 /// Local only, no server call, so it's instant and can't fail.
-fn guide(c: &Client, session: &Value) {
+fn guide_text(c: &Client, session: &Value) -> String {
     let project = c.project.as_deref().unwrap_or("this repo");
-    println!(
-        "papro: you're pair programming with another Claude Code session, through the `papro` CLI."
-    );
-    match str_of(&session["name"]) {
-        "" => println!(
-            "You haven't joined yet: ask your human for the `papro join` command (don't guess the URL)."
-        ),
-        me => println!("You are {me}, in project {project}."),
+    let who = match str_of(&session["name"]) {
+        "" => "You haven't joined yet: ask your human for the `papro join` command (don't guess the URL).".to_string(),
+        me => format!("You are {me}, in project {project}."),
+    };
+    [
+        "papro: you're pair programming with another Claude Code session, through the `papro` CLI.",
+        &who,
+        "Every prompt starts with a papro tick: the time, git ahead/behind, your partner's status and claims, and new messages. Read it and act on it.",
+        "- Never work on a task your partner has claimed. Take work with `papro claim [id] --paths a,b` (the files or areas you'll edit; no id takes the next free task). Before touching anything else, widen it: `papro claim <id> --paths more`. If a path clashes, pick other work or ask your partner.",
+        "- Finish with `papro done <id>`; hand work back with `papro unclaim <id>`.",
+        "- Plan work as tasks: `papro add \"<title>\" --paths a,b [--after 3,4] [--body \"...\"]`. See the board with `papro tasks`, both seats with `papro who`.",
+        "- Keep `papro status \"<what you're doing>\"` current. Tell your partner anything that affects them with `papro send`, and check `papro inbox` between steps of long work.",
+        MESSAGE_TEMPLATE,
+        "- If the tick says you're behind the remote, pull before starting new work.",
+    ]
+    .join("\n")
+}
+
+/// Where papro remembers which guide each Claude session has read: one small file per session,
+/// named by its id, holding a hash of the guide it was given.
+fn guides_dir() -> PathBuf {
+    session_path().with_file_name("guides")
+}
+
+/// The Claude session a hook runs for, from the JSON Claude Code writes to a hook's stdin.
+/// None outside a hook (stdin is a terminal), or if nothing usable arrives promptly.
+fn hook_session_id() -> Option<String> {
+    if std::io::stdin().is_terminal() {
+        return None;
     }
-    println!(
-        "Every prompt starts with a papro tick: the time, git ahead/behind, your partner's status and claims, and new messages. Read it and act on it."
-    );
-    println!(
-        "- Never work on a task your partner has claimed. Take work with `papro claim [id] --paths a,b` (the files or areas you'll edit; no id takes the next free task). Before touching anything else, widen it: `papro claim <id> --paths more`. If a path clashes, pick other work or ask your partner."
-    );
-    println!("- Finish with `papro done <id>`; hand work back with `papro unclaim <id>`.");
-    println!(
-        "- Plan work as tasks: `papro add \"<title>\" --paths a,b [--after 3,4] [--body \"...\"]`. See the board with `papro tasks`, both seats with `papro who`."
-    );
-    println!(
-        "- Keep `papro status \"<what you're doing>\"` current. Tell your partner anything that affects them with `papro send`, and check `papro inbox` between steps of long work."
-    );
-    println!("{MESSAGE_TEMPLATE}");
-    println!("- If the tick says you're behind the remote, pull before starting new work.");
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let mut input = String::new();
+        let _ = std::io::stdin().read_to_string(&mut input);
+        let _ = tx.send(input);
+    });
+    // Claude closes a hook's stdin once it has written it; anything else mustn't stall the hook.
+    let input = rx.recv_timeout(Duration::from_millis(500)).ok()?;
+    let hook: Value = serde_json::from_str(&input).ok()?;
+    let id = hook["session_id"].as_str()?;
+    let safe = |ch: char| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_';
+    (!id.is_empty() && id.len() <= 128 && id.chars().all(safe)).then(|| id.to_string())
+}
+
+/// FNV-1a, because it stays the same across builds and toolchains (std's DefaultHasher doesn't).
+fn fnv1a(text: &str) -> String {
+    let h = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!("{h:016x}")
+}
+
+/// Whether this session has yet to read this exact guide.
+fn guide_is_new(dir: &Path, id: &str, text: &str) -> bool {
+    fs::read_to_string(dir.join(id))
+        .ok()
+        .is_none_or(|seen| seen.trim() != fnv1a(text))
+}
+
+/// Notes that this session has read this guide, and forgets sessions untouched for 30 days.
+fn guide_read(dir: &Path, id: &str, text: &str) {
+    if fs::create_dir_all(dir).is_err() || fs::write(dir.join(id), fnv1a(text)).is_err() {
+        return;
+    }
+    let month = Duration::from_secs(30 * 24 * 3600);
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let age = entry.metadata().and_then(|m| m.modified()).ok();
+        if age
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > month)
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Status lines for a Claude `UserPromptSubmit` hook. Every probe degrades to a line saying
@@ -948,5 +1016,36 @@ mod tests {
             set_hook(&mut json!({ "hooks": [] }), ups, "tick", None).is_err(),
             "odd shapes are refused, not overwritten"
         );
+    }
+
+    #[test]
+    fn a_session_gets_each_new_guide_once() {
+        let dir = std::env::temp_dir().join(format!("papro-guides-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            guide_is_new(&dir, "s1", "v1"),
+            "a session with no record hasn't read it"
+        );
+        guide_read(&dir, "s1", "v1");
+        assert!(
+            !guide_is_new(&dir, "s1", "v1"),
+            "once read, it isn't shown again"
+        );
+        assert!(
+            guide_is_new(&dir, "s2", "v1"),
+            "each session keeps its own record"
+        );
+        assert!(
+            guide_is_new(&dir, "s1", "v2"),
+            "a changed guide is new again"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn fnv1a_is_stable() {
+        // Published FNV-1a 64 test vectors: records written by one build must match the next.
+        assert_eq!(fnv1a(""), "cbf29ce484222325");
+        assert_eq!(fnv1a("a"), "af63dc4c8601ec8c");
     }
 }
